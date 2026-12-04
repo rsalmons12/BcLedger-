@@ -46,6 +46,27 @@ npm start
 
 The files in `samples/` are fake statements to try it with.
 
+## Businesses, people and access
+
+- **Multiple businesses.** Use the switcher at the top to open a business or start a new one. Each has its own transactions, categories, invoices, receipts and people. Business books use Schedule C categories; personal ones use household budget categories.
+- **Give out logins.** In *Business & people*, add someone's email and pick their access. If they have no login yet, Ledger creates one and shows a temporary password once; they choose their own the first time they sign in.
+
+| Access | Can do |
+|---|---|
+| Owner | Everything, including adding owners and deleting the business |
+| Manager | Budgets, categories, business details, adding people |
+| Bookkeeper | Import statements, file transactions, invoices, receipts |
+| View only | See everything and download reports |
+
+- **Site admin** (the first account) sees every login, can reset passwords and remove logins.
+
+## Invoices, reports, budgets, receipts
+
+- **Invoices**: numbered automatically, with a private link your customer can open and print. When a bank deposit matches an open invoice, Ledger suggests marking it paid.
+- **Reports**: profit & loss by month, quarter or year, and a Schedule C summary for the tax year. Both download as CSV.
+- **Budgets**: a monthly amount per category; the overview flags anything over.
+- **Receipts & checks**: drop photos or PDFs. With Claude connected, Ledger reads the vendor, date and total (or check number, payee and amount) and finds the matching bank transaction. Cash receipts can become expenses in one click.
+
 ## What it reads
 
 | Format | Notes |

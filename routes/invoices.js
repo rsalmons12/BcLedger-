@@ -274,6 +274,6 @@ export function renderInvoice(inv, book, cust) {
   </tfoot></table>
   ${inv.notes ? `<p class="notes">${nl(inv.notes)}</p>` : ''}
   ${book.invoice_footer ? `<p class="foot">${nl(book.invoice_footer)}</p>` : ''}
-  <p class="print"><button onclick="window.print()">Print or save as PDF</button></p>
-</main></body></html>`;
+  <p class="print"><button id="print">Print or save as PDF</button></p>
+</main><script src="/invoice.js"></script></body></html>`;
 }

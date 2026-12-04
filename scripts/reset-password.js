@@ -8,10 +8,10 @@ const email = String(process.argv[2] || '').trim().toLowerCase();
 if (!email) { console.error('Usage: npm run reset-password -- you@example.com'); process.exit(1); }
 const pool = createPool();
 const pw = crypto.randomBytes(12).toString('base64url');
-const { rows } = await pool.query('UPDATE users SET pass_hash = $1 WHERE email = $2 RETURNING id', [await hashPassword(pw), email]);
+const { rows } = await pool.query('UPDATE users SET pass_hash = $1, must_change_password = true WHERE email = $2 RETURNING id', [await hashPassword(pw), email]);
 if (!rows[0]) { console.error('No account with that email.'); process.exitCode = 1; }
 else {
   await pool.query('DELETE FROM sessions WHERE user_id = $1', [rows[0].id]);
-  console.log(`New password for ${email}: ${pw}\nSign in and change it from the account menu.`);
+  console.log(`New password for ${email}: ${pw}\nThey will be asked to choose a new one after signing in.`);
 }
 await pool.end();

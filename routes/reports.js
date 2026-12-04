@@ -31,6 +31,13 @@ export function reportsRoutes(pool, loadBook) {
 
   // Builds the P&L: income and expense categories by period, with totals and net.
   async function pnl(bookId, from, to, by) {
+    // Don't show years of empty columns: trim the range to where there is data.
+    const { rows: [span] } = await pool.query('SELECT MIN(date)::text lo, MAX(date)::text hi FROM transactions WHERE book_id = $1', [bookId]);
+    if (span.lo && by !== 'total') {
+      if (from < span.lo) from = span.lo.slice(0, 8) + '01';
+      if (to > span.hi) to = span.hi;
+      if (from > to) to = from;
+    }
     const { rows: cats } = await pool.query('SELECT name, kind, tax_line, sort FROM categories WHERE book_id = $1 ORDER BY sort, name', [bookId]);
     const { rows } = await pool.query(
       `SELECT date::text AS date, category, SUM(amount)::float AS total, COUNT(*)::int AS n FROM transactions

@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Ledger</title>
+<title>BC Book Ledger</title>
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%23ff4a1c'/%3E%3Crect x='7' y='17' width='4' height='8' fill='%23111'/%3E%3Crect x='14' y='11' width='4' height='14' fill='%23111'/%3E%3Crect x='21' y='6' width='4' height='19' fill='%23111'/%3E%3C/svg%3E">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -12,11 +12,13 @@
 </head>
 <body>
 <header class="top band">
-  <a class="mark" href="/" aria-label="Ledger home"><span class="glyph" aria-hidden="true"><i></i><i></i><i></i></span>Ledger</a>
+  <a class="mark" href="#overview" aria-label="Ledger home"><span class="glyph" aria-hidden="true"><i></i><i></i><i></i></span>Ledger</a>
+  <label class="sr" for="bookpick">Business</label>
+  <select id="bookpick" class="bookpick"></select>
   <div class="topctl">
     <label class="sr" for="period">Period</label>
     <select id="period"></select>
-    <a class="btn ghost" id="export" href="/api/export.csv">Export CSV</a>
+    <a class="btn ghost" id="export" href="#">Export CSV</a>
     <div class="acct">
       <button class="btn ghost" id="acctbtn" aria-haspopup="true" aria-expanded="false"><span id="who">Account</span></button>
       <div class="menu" id="acctmenu" hidden>
@@ -26,12 +28,23 @@
     </div>
   </div>
 </header>
+<nav class="tabs band" id="tabs" aria-label="Sections">
+  <a href="#overview">Overview</a>
+  <a href="#invoices">Invoices</a>
+  <a href="#reports">Reports</a>
+  <a href="#budgets">Budgets</a>
+  <a href="#documents">Receipts &amp; checks</a>
+  <a href="#settings">Business &amp; people</a>
+  <a href="#admin" id="admintab" hidden>Site admin</a>
+  <span class="rolebadge" id="rolebadge"></span>
+</nav>
 
-<section class="drop band" id="dropband">
+<div class="view" data-view="overview">
+<section class="drop band w" id="dropband">
   <label class="dropzone" id="dropzone" for="file">
-    <input type="file" id="file" multiple accept=".csv,.tsv,.txt,.ofx,.qfx,.qbo,.pdf">
+    <input type="file" id="file" multiple accept=".csv,.tsv,.txt,.ofx,.qfx,.qbo,.pdf,.xlsx,image/*">
     <span class="dz-big">Drop statements here</span>
-    <span class="dz-small">CSV, OFX, QFX, QBO or PDF from any bank or card. Or <u>choose files</u>. Duplicates are skipped, so overlapping statements are fine.</span>
+    <span class="dz-small">Statements as CSV, Excel, OFX, QFX, QBO or PDF, plus photos of receipts and checks. Or <u>choose files</u>. Duplicates are skipped.</span>
   </label>
   <div class="dropside" id="dropside"></div>
 </section>
@@ -59,7 +72,8 @@
       <input type="search" id="q" placeholder="Search descriptions, notes, amounts" aria-label="Search">
       <select id="fcat" aria-label="Category filter"></select>
       <select id="facct" aria-label="Account filter"></select>
-      <button class="btn" id="aisort" hidden>Sort the rest with Claude</button>
+      <button class="btn ghost w" id="addtx">Add transaction</button>
+      <button class="btn w" id="aisort" hidden>Sort the rest with Claude</button>
     </div>
     <div class="bulk" id="bulk" hidden>
       <span id="bulkn"></span>
@@ -77,7 +91,7 @@
     <button class="btn ghost more" id="more" hidden>Show more</button>
   </section>
 
-  <section class="band admin">
+  <section class="band admin w">
     <div class="panel">
       <div class="ph"><h2>Statements</h2></div>
       <ul class="list" id="imports"></ul>
@@ -105,8 +119,16 @@
 
 <section class="band empty" id="empty" hidden>
   <h1>Your books are empty</h1>
-  <p>Download a statement from your bank's website (CSV is the most reliable, look for "Download transactions" or "Export"), then drop it above. Every line is filed into a category: groceries, dining, rent, subscriptions and so on. Change any one and Ledger offers to remember it for next time.</p>
+  <p>Download a statement from your bank's website (CSV or Excel is the most reliable, look for "Download transactions" or "Export"), then drop it above. Every line is filed into a category. Change any one and Ledger offers to remember it for next time.</p>
 </section>
+</div>
+
+<div class="view" data-view="invoices" hidden><section class="band" id="invoicesView"></section></div>
+<div class="view" data-view="reports" hidden><section class="band" id="reportsView"></section></div>
+<div class="view" data-view="budgets" hidden><section class="band" id="budgetsView"></section></div>
+<div class="view" data-view="documents" hidden><section class="band" id="documentsView"></section></div>
+<div class="view" data-view="settings" hidden><section class="band" id="settingsView"></section></div>
+<div class="view" data-view="admin" hidden><section class="band" id="adminView"></section></div>
 
 <div class="overlay" id="overlay" hidden><div>Drop to read statements</div></div>
 
@@ -133,7 +155,29 @@
   </form>
 </dialog>
 
+<dialog id="txdlg">
+  <form class="dlg" id="txform">
+    <h2>Add a transaction</h2>
+    <p class="hint">For cash, checks or anything that isn't on a statement.</p>
+    <div class="grid2">
+      <label class="field">Date<input type="date" id="txdate" required></label>
+      <label class="field">Amount<input type="number" step="0.01" id="txamt" required placeholder="-45.00"></label>
+    </div>
+    <label class="field">Money<select id="txdir"><option value="out">Going out (expense)</option><option value="in">Coming in (income)</option></select></label>
+    <label class="field">Description<input id="txdesc" required placeholder="Who was it with?"></label>
+    <div class="grid2">
+      <label class="field">Category<select id="txcat"></select></label>
+      <label class="field">Account<input id="txacct" value="Cash"></label>
+    </div>
+    <label class="field">Note<input id="txnote"></label>
+    <p class="err" id="txerr" role="alert"></p>
+    <div class="dlgfoot"><button type="button" class="btn ghost" data-close>Cancel</button><button class="btn primary">Add</button></div>
+  </form>
+</dialog>
+
+<dialog id="dlg"><div class="dlg" id="dlgbody"></div></dialog>
+
 <div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
-<script src="app.js"></script>
+<script type="module" src="app.js"></script>
 </body>
 </html>

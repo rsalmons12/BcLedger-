@@ -1,0 +1,64 @@
+// Shared helpers for every screen.
+export const $ = (s, root = document) => root.querySelector(s);
+export const $$ = (s, root = document) => [...root.querySelectorAll(s)];
+export const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const money = new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD' });
+const money0 = new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD', maximumFractionDigits: 0 });
+export const fmt = n => money.format(n);
+export const fmt0 = n => money0.format(n);
+export const MONTHS = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
+export const monthName = (k, s) => { const [y, m] = k.split('-'); return (s ? MONTHS[+m - 1].slice(0, 3) : MONTHS[+m - 1]) + ' ' + y; };
+export const niceDate = d => { if (!d) return ''; const [y, m, dd] = d.split('-'); return `${MONTHS[+m - 1].slice(0, 3)} ${+dd}, ${y}`; };
+export const today = () => { const d = new Date(); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`; };
+export const plural = (n, w) => `${n.toLocaleString()} ${w}${n === 1 ? '' : 's'}`;
+
+// Who is signed in and which business is open.
+export const ctx = { me: null, book: null, role: 'viewer' };
+const LEVEL = { viewer: 1, bookkeeper: 2, manager: 3, owner: 4 };
+const NEED = { read: 1, write: 2, settings: 3, owner: 4 };
+export const can = action => (LEVEL[ctx.role] || 0) >= NEED[action];
+export const B = (p = '') => `/api/b/${ctx.book?.id}${p}`;
+
+export async function api(url, opts = {}) {
+  const init = { ...opts, headers: { 'X-Ledger': '1' } };
+  if (opts.json !== undefined) { init.method = init.method || 'POST'; init.headers['Content-Type'] = 'application/json'; init.body = JSON.stringify(opts.json); }
+  const res = await fetch(url, init);
+  const body = await res.json().catch(() => ({}));
+  if (res.status === 401 || body.mustChangePassword) { location.href = '/login'; throw new Error('Please sign in.'); }
+  if (!res.ok) throw new Error(body.error || `Request failed (${res.status})`);
+  return body;
+}
+
+let toastTimer;
+export function toast(msg, actions = [], ms = 9000) {
+  const t = $('#toast');
+  t.innerHTML = `<span>${esc(msg)}</span>` + actions.map((a, i) => `<button data-i="${i}">${esc(a.label)}</button>`).join('');
+  t.hidden = false;
+  $$('button', t).forEach(b => b.onclick = async () => { t.hidden = true; try { await actions[+b.dataset.i].run(); } catch (e) { toast(e.message); } });
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => { t.hidden = true; }, ms);
+}
+
+// A general-purpose dialog: pass HTML, get the dialog body back.
+export function dialog(html, { wide } = {}) {
+  const d = $('#dlg');
+  d.classList.toggle('wide', !!wide);
+  $('#dlgbody').innerHTML = html;
+  $$('[data-close]', d).forEach(b => b.onclick = () => d.close());
+  if (!d.open) d.showModal();
+  return $('#dlgbody');
+}
+export const closeDialog = () => $('#dlg').close();
+
+// Run an async click handler with the button disabled; show errors as a toast.
+export function busy(btn, fn, label) {
+  return async (...args) => {
+    const old = btn.textContent;
+    btn.disabled = true;
+    if (label) btn.textContent = label;
+    try { await fn(...args); } catch (e) { toast(e.message); } finally { btn.disabled = false; if (label) btn.textContent = old; }
+  };
+}
+
+export const catOptions = (cats, selected, blank) =>
+  (blank !== undefined ? `<option value="">${esc(blank)}</option>` : '') + cats.map(c => `<option${c.name === selected ? ' selected' : ''}>${esc(c.name)}</option>`).join('');

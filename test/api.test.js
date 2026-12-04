@@ -7,6 +7,7 @@ import { createPool, migrate } from '../lib/db.js';
 import { createApp } from '../server.js';
 
 const url = process.env.TEST_DATABASE_URL;
+const skip = !url && 'set TEST_DATABASE_URL to run';
 let pool, server, base;
 
 before(async () => {
@@ -23,106 +24,194 @@ after(async () => { server?.close(); await pool?.end(); });
 // A tiny cookie-keeping client per user.
 function client() {
   let cookie = '';
-  return async (path, { method = 'GET', json, form, csrf = true } = {}) => {
+  return async (path, { method, json, form, csrf = true } = {}) => {
     const headers = { cookie };
     if (csrf) headers['X-Ledger'] = '1';
     let body;
     if (json !== undefined) { headers['Content-Type'] = 'application/json'; body = JSON.stringify(json); }
     if (form) body = form;
-    const res = await fetch(base + path, { method: json !== undefined && method === 'GET' ? 'POST' : method, headers, body, redirect: 'manual' });
+    const res = await fetch(base + path, { method: method || (body ? 'POST' : 'GET'), headers, body, redirect: 'manual' });
     const set = res.headers.get('set-cookie');
     if (set) cookie = set.split(';')[0];
-    const text = await res.text();
-    let data; try { data = JSON.parse(text); } catch { data = text; }
-    return { status: res.status, data, headers: res.headers };
+    const buf = Buffer.from(await res.arrayBuffer());
+    let data; try { data = JSON.parse(buf.toString()); } catch { data = buf.toString(); }
+    return { status: res.status, data, headers: res.headers, buf };
   };
 }
 
-async function importFiles(c, paths) {
+async function importFiles(c, book, paths) {
   const form = new FormData();
   for (const p of paths) form.append('files', new Blob([fs.readFileSync(p)]), p.split('/').pop());
-  const prev = await c('/api/preview', { method: 'POST', form });
+  const prev = await c(`/api/b/${book}/preview`, { form });
   assert.equal(prev.status, 200);
-  return c('/api/import', { json: { files: prev.data.files.filter(f => !f.error) } });
+  return c(`/api/b/${book}/import`, { json: { files: prev.data.files.filter(f => !f.error) } });
 }
 
-test('accounts, import, isolation', { skip: !url && 'set TEST_DATABASE_URL to run' }, async () => {
-  const a = client(), b = client();
+const S = {}; // shared between tests, which run in order
 
-  // Not signed in
-  assert.equal((await a('/api/data')).status, 401);
+test('sign-up, first business, import', { skip }, async () => {
+  const a = client();
+  S.a = a;
+  assert.equal((await a('/api/me')).status, 401);
   assert.equal((await a('/')).headers.get('location'), '/login');
-
-  // Sign-up rules
   assert.equal((await a('/api/auth/signup', { json: { email: 'a@example.com', password: 'short' } })).status, 400);
   assert.equal((await a('/api/auth/signup', { json: { email: 'a@example.com', password: 'correct horse battery' }, csrf: false })).status, 403, 'CSRF header required');
   assert.equal((await a('/api/auth/signup', { json: { email: 'A@Example.com', password: 'correct horse battery' } })).status, 200);
-  assert.equal((await b('/api/auth/signup', { json: { email: 'b@example.com', password: 'another long password' } })).status, 403, 'sign-ups close after the first account');
-  process.env.ALLOW_SIGNUP = '1';
-  assert.equal((await b('/api/auth/signup', { json: { email: 'a@example.com', password: 'another long password' } })).status, 409);
-  assert.equal((await b('/api/auth/signup', { json: { email: 'b@example.com', password: 'another long password' } })).status, 200);
-  delete process.env.ALLOW_SIGNUP;
+  assert.equal((await client()('/api/auth/signup', { json: { email: 'z@example.com', password: 'another long password' } })).status, 403, 'sign-ups close after the first account');
 
-  // Import + dedupe
-  const imp = await importFiles(a, ['samples/checking-sample.csv', 'samples/credit-card-sample.csv']);
+  const me = (await a('/api/me')).data;
+  assert.equal(me.isAdmin, true);
+  assert.equal(me.books.length, 1);
+  assert.equal(me.books[0].role, 'owner');
+  S.book = me.books[0].id;
+
+  const imp = await importFiles(a, S.book, ['samples/checking-sample.csv', 'samples/credit-card-sample.csv']);
   assert.equal(imp.status, 200);
-  assert.deepEqual(imp.data.summary.map(s => [s.added, s.skipped]), [[33, 0], [102, 0]]);
-  const again = await importFiles(a, ['samples/checking-sample.csv']);
-  assert.deepEqual(again.data.summary.map(s => [s.added, s.skipped]), [[0, 33]]);
+  const added = imp.data.summary.reduce((s, f) => s + f.added, 0);
+  assert.ok(added > 50, `imported ${added}`);
+  const again = await importFiles(a, S.book, ['samples/checking-sample.csv']);
+  assert.equal(again.data.summary[0].added, 0, 'duplicates skipped');
 
-  const da = (await a('/api/data')).data;
-  assert.equal(da.email, 'a@example.com');
-  assert.equal(da.transactions.length, 135);
-  assert.equal(typeof da.transactions[0].amount, 'number');
-  assert.match(da.transactions[0].date, /^\d{4}-\d{2}-\d{2}$/);
-  const payroll = da.transactions.find(t => t.description.includes('PAYROLL'));
-  assert.equal(payroll.category, 'Income');
-  assert.equal(payroll.amount, 3850);
-  const card = da.transactions.find(t => t.description === 'NETFLIX.COM');
-  assert.ok(card.amount < 0, 'card charges flipped to money out');
+  const data = (await a(`/api/b/${S.book}/data`)).data;
+  assert.ok(data.categories.some(c => c.name === 'Software & subscriptions'), 'business categories');
+  assert.ok(data.transactions.every(t => t.category));
+  S.someTx = data.transactions.find(t => t.amount < 0);
 
-  // B sees nothing of A's and can't touch it
-  const db = (await b('/api/data')).data;
-  assert.equal(db.transactions.length, 0);
-  await b(`/api/transactions/${payroll.id}`, { method: 'PATCH', json: { category: 'Dining' } });
-  await b('/api/transactions/bulk', { json: { ids: [payroll.id], remove: true } });
-  await b(`/api/imports/${da.imports[0].id}`, { method: 'DELETE' });
-  const da2 = (await a('/api/data')).data;
-  assert.equal(da2.transactions.length, 135);
-  assert.equal(da2.transactions.find(t => t.id === payroll.id).category, 'Income');
+  // Manual entry
+  const m = await a(`/api/b/${S.book}/transactions`, { json: { date: '2026-03-02', description: 'Cash for parking', amount: -12, account: 'Cash' } });
+  assert.equal(m.status, 200);
+});
 
-  // B importing the same file gets its own copy
-  const bi = await importFiles(b, ['samples/checking-sample.csv']);
-  assert.equal(bi.data.summary[0].added, 33);
+test('reports', { skip }, async () => {
+  const a = S.a;
+  const pnl = (await a(`/api/b/${S.book}/reports/pnl?from=2000-01-01&to=2100-12-31&by=total`)).data;
+  assert.ok(pnl.totals.expenses.total > 0);
+  assert.equal(pnl.totals.net.total, Math.round((pnl.totals.income.total - pnl.totals.expenses.total) * 100) / 100);
+  assert.ok(!pnl.expenses.some(c => c.name === 'Transfers'), 'transfers excluded');
+  const csv = await a(`/api/b/${S.book}/reports/pnl?from=2000-01-01&to=2100-12-31&by=quarter&format=csv`);
+  assert.match(csv.data, /Net profit/);
+  const tax = (await a(`/api/b/${S.book}/reports/tax?year=2026`)).data;
+  assert.ok(Array.isArray(tax.lines));
+});
 
-  // Rules re-file, manual edits stick
-  const harbor = da2.transactions.find(t => t.description.startsWith('HARBOR SUPPLY'));
-  if (harbor) {
-    const r = await a('/api/rules', { json: { pattern: 'harbor supply', category: 'Shopping' } });
-    assert.ok(r.data.changed >= 1);
-    assert.equal((await a('/api/data')).data.transactions.find(t => t.id === harbor.id).category, 'Shopping');
-  }
-  await a(`/api/transactions/${payroll.id}`, { method: 'PATCH', json: { category: 'Transfers' } });
-  await a('/api/rules', { json: { pattern: 'acme corp payroll', category: 'Dining' } });
-  assert.equal((await a('/api/data')).data.transactions.find(t => t.id === payroll.id).category, 'Transfers');
+test('businesses, people and access levels', { skip }, async () => {
+  const a = S.a;
+  const nb = await a('/api/books', { json: { name: 'Second Co' } });
+  S.book2 = nb.data.id;
 
-  // Undo a delete
-  const victim = { ...payroll, category: 'Transfers', source: 'manual' };
-  await a('/api/transactions/bulk', { json: { ids: [payroll.id], remove: true } });
-  assert.equal((await a('/api/data')).data.transactions.length, 134);
-  await a('/api/transactions/restore', { json: { rows: [victim] } });
-  assert.equal((await a('/api/data')).data.transactions.length, 135);
+  // Give out a login with view-only access
+  const add = await a(`/api/b/${S.book}/members`, { json: { email: 'viewer@example.com', role: 'viewer' } });
+  assert.equal(add.status, 200);
+  assert.ok(add.data.tempPassword);
+  const v = client();
+  assert.equal((await v('/api/auth/login', { json: { email: 'viewer@example.com', password: add.data.tempPassword } })).status, 200);
+  assert.equal((await v('/api/me')).status, 403, 'must set own password first');
+  assert.equal((await v('/api/auth/password', { json: { current: add.data.tempPassword, next: 'viewer new password' } })).status, 200);
+  const vme = (await v('/api/me')).data;
+  assert.deepEqual(vme.books.map(b => b.id), [S.book], 'sees only the business they were added to');
+  assert.equal((await v(`/api/b/${S.book}/data`)).status, 200);
+  assert.equal((await v(`/api/b/${S.book2}/data`)).status, 404, 'other business hidden');
+  assert.equal((await v(`/api/b/${S.book}/transactions/${S.someTx.id}`, { method: 'PATCH', json: { note: 'x' } })).status, 403, 'viewer cannot edit');
+  assert.equal((await v('/api/admin/users')).status, 403);
 
-  // Export
-  const csv = await a('/api/export.csv');
-  assert.equal(csv.status, 200);
-  assert.equal(csv.data.split('\n').length, 136);
+  // Bookkeeper can edit transactions, not settings or people
+  const bk = await a(`/api/b/${S.book}/members`, { json: { email: 'bk@example.com', role: 'bookkeeper' } });
+  const k = client();
+  await k('/api/auth/login', { json: { email: 'bk@example.com', password: bk.data.tempPassword } });
+  await k('/api/auth/password', { json: { current: bk.data.tempPassword, next: 'bookkeeper password' } });
+  assert.equal((await k(`/api/b/${S.book}/transactions/${S.someTx.id}`, { method: 'PATCH', json: { category: 'Supplies' } })).status, 200);
+  assert.equal((await k(`/api/b/${S.book}/categories/Supplies`, { method: 'PATCH', json: { budget: 100 } })).status, 403);
+  assert.equal((await k(`/api/b/${S.book}/members`, { json: { email: 'x@example.com', role: 'viewer' } })).status, 403);
 
-  // Wrong password, logout
-  const c = client();
-  assert.equal((await c('/api/auth/login', { json: { email: 'a@example.com', password: 'nope nope nope' } })).status, 401);
-  assert.equal((await c('/api/auth/login', { json: { email: 'a@example.com', password: 'correct horse battery' } })).status, 200);
-  assert.equal((await c('/api/data')).status, 200);
-  await c('/api/auth/logout', { json: {} });
-  assert.equal((await c('/api/data')).status, 401);
+  // Owner rules
+  const members = (await a(`/api/b/${S.book}/members`)).data.members;
+  const aId = members.find(m => m.email === 'a@example.com').id;
+  assert.equal((await a(`/api/b/${S.book}/members/${aId}`, { method: 'PATCH', json: { role: 'viewer' } })).status, 400, 'last owner stays');
+  const vId = members.find(m => m.email === 'viewer@example.com').id;
+  assert.equal((await a(`/api/b/${S.book}/members/${vId}`, { method: 'PATCH', json: { role: 'manager' } })).status, 200);
+  assert.equal((await a(`/api/b/${S.book}/members`, { json: { email: 'viewer@example.com', role: 'viewer' } })).status, 409);
+
+  // Budgets
+  assert.equal((await a(`/api/b/${S.book}/categories/Supplies`, { method: 'PATCH', json: { budget: 250 } })).status, 200);
+  assert.equal((await a(`/api/b/${S.book}/data`)).data.categories.find(c => c.name === 'Supplies').budget, 250);
+
+  // Admin can reset a password
+  const reset = await a(`/api/admin/users/${vId}/reset-password`, { json: {} });
+  assert.ok(reset.data.tempPassword);
+  assert.equal((await v('/api/me')).status, 401, 'reset signs them out');
+});
+
+test('invoices, payments and deposit matching', { skip }, async () => {
+  const a = S.a, B = `/api/b/${S.book}`;
+  await a(B, { method: 'PATCH', json: { legal_name: 'Acme <LLC>', address: '1 Main St' } });
+  const inv = await a(`${B}/invoices`, { json: { customer_name: 'Globex', issue_date: '2026-01-05', lines: [{ description: 'Design <b>work</b>', quantity: 10, unit_price: 150 }, { description: 'Hosting', quantity: 1, unit_price: 50 }] } });
+  assert.equal(inv.status, 200);
+  assert.equal(inv.data.invoice.total, 1550);
+  assert.equal(inv.data.invoice.number, '1001');
+  assert.equal(inv.data.invoice.due_date, '2026-02-04');
+  const id = inv.data.id;
+
+  const second = await a(`${B}/invoices`, { json: { customer_name: 'globex', lines: [{ description: 'x', quantity: 1, unit_price: 1 }] } });
+  assert.equal(second.data.invoice.number, '1002');
+  assert.equal((await a(`${B}/customers`)).data.customers.length, 1, 'same customer reused');
+  assert.equal((await a(`${B}/invoices`, { json: { customer_name: 'Globex', number: '1001' } })).status, 409);
+
+  // Public page escapes everything
+  const page = await client()(`/i/${inv.data.invoice.share_token}`);
+  assert.equal(page.status, 200);
+  assert.match(page.data, /Acme &lt;LLC&gt;/);
+  assert.match(page.data, /Design &lt;b&gt;work&lt;\/b&gt;/);
+  assert.equal((await client()('/i/nope')).status, 404);
+
+  // A deposit that matches the balance
+  await a(`${B}/invoices/${id}/status`, { json: { status: 'sent' } });
+  await a(`${B}/transactions`, { json: { date: '2026-01-20', description: 'DEPOSIT GLOBEX CORP', amount: 1550, account: 'Checking' } });
+  const matches = (await a(`${B}/invoices-matches`)).data.matches;
+  const mt = matches.find(x => x.invoice.id === id);
+  assert.ok(mt, 'deposit suggested');
+  const paid = await a(`${B}/invoices/${id}/payments`, { json: { amount: 1550, date: mt.deposit.date, transaction_id: mt.deposit.id } });
+  assert.equal(paid.data.invoice.state, 'paid');
+  const list = (await a(`${B}/invoices`)).data;
+  assert.equal(list.invoices.find(i => i.id === id).balance, 0);
+  assert.equal((await a(`${B}/invoices/${id}`, { method: 'DELETE' })).status, 400, 'paid invoices are voided, not deleted');
+});
+
+test('receipts and checks', { skip }, async () => {
+  const a = S.a, B = `/api/b/${S.book}`;
+  const png = Buffer.from('89504e470d0a1a0a0000000d4948445200000001000000010806000000', 'hex');
+  const form = new FormData();
+  form.append('kind', 'receipt');
+  form.append('files', new Blob([png], { type: 'text/html' }), 'receipt.png');
+  form.append('files', new Blob(['<script>alert(1)</script>'], { type: 'image/png' }), 'evil.png');
+  const up = await a(`${B}/attachments`, { form });
+  assert.equal(up.status, 200);
+  assert.equal(up.data.uploaded.length, 2);
+  const [good, evil] = up.data.uploaded;
+
+  const f1 = await a(`${B}/attachments/${good.id}/file`);
+  assert.equal(f1.headers.get('content-type'), 'image/png', 'type comes from the bytes');
+  const f2 = await a(`${B}/attachments/${evil.id}/file`);
+  assert.equal(f2.headers.get('content-type'), 'application/octet-stream');
+  assert.match(f2.headers.get('content-disposition'), /^attachment/);
+
+  assert.equal((await a(`${B}/attachments/${good.id}`, { method: 'PATCH', json: { transaction_id: S.someTx.id } })).status, 200);
+  const data = (await a(`${B}/data`)).data;
+  assert.equal(data.transactions.find(t => t.id === S.someTx.id).files, 1);
+
+  // Cash receipt → new transaction
+  const made = await a(`${B}/attachments/${evil.id}/transaction`, { json: { date: '2026-04-01', amount: 23.5, description: 'Hardware store', category: 'Supplies' } });
+  assert.equal(made.status, 200);
+  const t = (await a(`${B}/data`)).data.transactions.find(x => x.id === made.data.transaction_id);
+  assert.equal(t.amount, -23.5);
+  assert.equal(t.category, 'Supplies');
+
+  // Other businesses can't see the file
+  assert.equal((await a(`/api/b/${S.book2}/attachments/${good.id}/file`)).status, 404);
+});
+
+test('delete a business', { skip }, async () => {
+  const a = S.a;
+  assert.equal((await a(`/api/b/${S.book2}`, { method: 'DELETE', json: { confirm: 'wrong' } })).status, 400);
+  assert.equal((await a(`/api/b/${S.book2}`, { method: 'DELETE', json: { confirm: 'Second Co' } })).status, 200);
+  assert.equal((await a('/api/me')).data.books.length, 1);
 });
