@@ -1,0 +1,26 @@
+# Render Blueprint: one web service + one PostgreSQL database.
+# On render.com: New > Blueprint > pick this GitHub repo.
+services:
+  - type: web
+    name: ledger
+    runtime: docker
+    plan: starter
+    healthCheckPath: /healthz
+    autoDeploy: true
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: DATABASE_URL
+        fromDatabase:
+          name: ledger-db
+          property: connectionString
+      - key: ANTHROPIC_API_KEY
+        sync: false          # paste your key in the Render dashboard (optional)
+      - key: ALLOW_SIGNUP
+        value: "0"           # only the first account can sign up; set to 1 to let others join
+
+databases:
+  - name: ledger-db
+    plan: basic-256mb
+    databaseName: ledger
+    user: ledger

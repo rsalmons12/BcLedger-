@@ -14,9 +14,10 @@ const SRC = { rule: 'your rule', claude: 'Claude', manual: '' , auto: '' };
 const S = { data: null, period: '', q: '', cat: '', acct: '', sel: new Set(), lim: 200, kinds: {} };
 
 async function api(url, opts = {}) {
-  const init = { ...opts };
-  if (opts.json !== undefined) { init.method = init.method || 'POST'; init.headers = { 'Content-Type': 'application/json' }; init.body = JSON.stringify(opts.json); }
+  const init = { ...opts, headers: { 'X-Ledger': '1' } };
+  if (opts.json !== undefined) { init.method = init.method || 'POST'; init.headers['Content-Type'] = 'application/json'; init.body = JSON.stringify(opts.json); }
   const res = await fetch(url, init);
+  if (res.status === 401) { location.href = '/login'; throw new Error('Please sign in.'); }
   const body = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(body.error || `Request failed (${res.status})`);
   return body;
@@ -34,6 +35,7 @@ function toast(msg, actions = [], ms = 9000) {
 
 async function load() {
   S.data = await api('/api/data');
+  $('#who').textContent = S.data.email;
   S.kinds = Object.fromEntries(S.data.categories.map(c => [c.name, c.kind]));
   const months = monthsList();
   if (!S.period || (S.period !== 'all' && !months.includes(S.period) && !S.period.match(/^\d{4}$/))) S.period = months[0] || 'all';
@@ -411,6 +413,21 @@ window.addEventListener('dragenter', e => { if ([...e.dataTransfer.types].includ
 window.addEventListener('dragleave', () => { dragDepth = Math.max(0, dragDepth - 1); if (!dragDepth) $('#overlay').hidden = true; });
 window.addEventListener('dragover', e => e.preventDefault());
 window.addEventListener('drop', e => { e.preventDefault(); dragDepth = 0; $('#overlay').hidden = true; readFiles(e.dataTransfer.files); });
+
+// ---------- Account ----------
+$('#acctbtn').onclick = () => { const m = $('#acctmenu'); m.hidden = !m.hidden; $('#acctbtn').setAttribute('aria-expanded', String(!m.hidden)); };
+document.addEventListener('click', e => { if (!e.target.closest('.acct')) { $('#acctmenu').hidden = true; $('#acctbtn').setAttribute('aria-expanded', 'false'); } });
+$('#signout').onclick = async () => { await api('/api/auth/logout', { method: 'POST' }); location.href = '/login'; };
+$('#pwopen').onclick = () => { $('#acctmenu').hidden = true; $('#pwerr').textContent = ''; $('#pwform').reset(); $('#pwdlg').showModal(); };
+$('#pwcancel').onclick = () => $('#pwdlg').close();
+$('#pwform').onsubmit = async e => {
+  e.preventDefault();
+  try {
+    await api('/api/auth/password', { json: { current: $('#pwcur').value, next: $('#pwnew').value } });
+    $('#pwdlg').close();
+    toast('Password changed. Other devices were signed out.');
+  } catch (err) { $('#pwerr').textContent = err.message; }
+};
 
 load().catch(e => { document.body.insertAdjacentHTML('beforeend', `<p class="band" style="color:var(--red)">Could not reach the Ledger server: ${esc(e.message)}</p>`); });
 }

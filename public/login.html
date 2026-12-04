@@ -1,0 +1,40 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Sign in · Ledger</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%23ff4a1c'/%3E%3Crect x='7' y='17' width='4' height='8' fill='%23111'/%3E%3Crect x='14' y='11' width='4' height='14' fill='%23111'/%3E%3Crect x='21' y='6' width='4' height='19' fill='%23111'/%3E%3C/svg%3E">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Instrument+Sans:wght@400;500;600;700&family=Sofia+Sans+Condensed:wght@700;800&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="styles.css">
+</head>
+<body class="auth">
+<div class="authwrap">
+  <section class="authart" aria-hidden="true">
+    <span class="mark big"><span class="glyph"><i></i><i></i><i></i></span>Ledger</span>
+    <div class="authbars">
+      <div><span>Housing</span><i style="width:100%"></i></div>
+      <div><span>Groceries</span><i style="width:46%"></i></div>
+      <div><span>Dining</span><i style="width:38%"></i></div>
+      <div><span>Transport</span><i style="width:24%"></i></div>
+      <div><span>Subscriptions</span><i style="width:11%"></i></div>
+    </div>
+    <p>Drop in your statements. Every transaction lands in a bucket.</p>
+  </section>
+  <main class="authform">
+    <h1 id="title">Sign in</h1>
+    <form id="form" novalidate>
+      <label class="field">Email<input type="email" id="email" autocomplete="email" required></label>
+      <label class="field">Password<input type="password" id="password" autocomplete="current-password" required></label>
+      <p class="hint" id="pwhint" hidden>At least 10 characters.</p>
+      <p class="err" id="err" role="alert"></p>
+      <button class="btn primary wide" id="submit">Sign in</button>
+    </form>
+    <p class="hint" id="switch" hidden></p>
+  </main>
+</div>
+<script src="login.js"></script>
+</body>
+</html>

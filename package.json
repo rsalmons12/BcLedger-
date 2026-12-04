@@ -5,19 +5,21 @@
   "type": "module",
   "main": "server.js",
   "scripts": {
-    "start": "node server.js",
-    "dev": "node --watch server.js",
-    "test": "node --test test/*.test.js"
+    "start": "node --env-file-if-exists=.env server.js",
+    "dev": "node --env-file-if-exists=.env --watch server.js",
+    "test": "node --env-file-if-exists=.env --test --test-concurrency=1 test/*.test.js",
+    "migrate": "node --env-file-if-exists=.env scripts/migrate.js",
+    "reset-password": "node --env-file-if-exists=.env scripts/reset-password.js"
   },
   "engines": {
-    "node": ">=20"
+    "node": ">=22"
   },
   "dependencies": {
     "@anthropic-ai/sdk": "^1.17.0",
-    "better-sqlite3": "^13.2.0",
     "express": "^5.3.0",
     "multer": "^2.5.0",
     "pdfjs-dist": "^6.5.438",
+    "pg": "^8.23.1",
     "zod": "^4.6.7"
   }
 }

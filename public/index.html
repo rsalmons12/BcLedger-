@@ -17,6 +17,13 @@
     <label class="sr" for="period">Period</label>
     <select id="period"></select>
     <a class="btn ghost" id="export" href="/api/export.csv">Export CSV</a>
+    <div class="acct">
+      <button class="btn ghost" id="acctbtn" aria-haspopup="true" aria-expanded="false"><span id="who">Account</span></button>
+      <div class="menu" id="acctmenu" hidden>
+        <button id="pwopen">Change password</button>
+        <button id="signout">Sign out</button>
+      </div>
+    </div>
   </div>
 </header>
 
@@ -112,6 +119,17 @@
       <button class="btn ghost" value="cancel">Cancel</button>
       <button class="btn primary" id="dlgok" value="ok">Import</button>
     </div>
+  </form>
+</dialog>
+
+<dialog id="pwdlg">
+  <form class="dlg" id="pwform">
+    <h2>Change password</h2>
+    <label class="field">Current password<input type="password" id="pwcur" autocomplete="current-password" required></label>
+    <label class="field">New password<input type="password" id="pwnew" autocomplete="new-password" minlength="10" required></label>
+    <p class="hint">At least 10 characters. Your other devices will be signed out.</p>
+    <p class="err" id="pwerr" role="alert"></p>
+    <div class="dlgfoot"><button type="button" class="btn ghost" id="pwcancel">Cancel</button><button class="btn primary">Save</button></div>
   </form>
 </dialog>
 

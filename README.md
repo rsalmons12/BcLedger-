@@ -1,12 +1,40 @@
 # Ledger
 
-Your own little QuickBooks. Drop in bank and credit card statements and every transaction gets sorted into a bucket (Groceries, Dining, Rent, Subscriptions and so on), with a monthly summary, a spending breakdown and a searchable transaction list.
+Your own bookkeeping website. Sign in, drop in bank and credit card statements, and every transaction gets sorted into a bucket (Groceries, Dining, Rent, Subscriptions and so on), with a monthly summary, a spending breakdown and a searchable transaction list.
 
-Everything stays on your computer in one SQLite file (`data/ledger.db`).
+- **Web app** with accounts: email and password sign-in, each person's books kept separate.
+- **PostgreSQL** database, with versioned migrations in `migrations/`.
+- **Deploys** to any host that runs Docker. A one-click Render setup is included, with a custom domain.
 
-## Run it
+## Put it online at your own domain (Render)
 
-You need Node.js 20 or newer.
+1. Push this repository to GitHub.
+2. On [render.com](https://render.com), choose **New → Blueprint** and pick the repository. `render.yaml` creates the web service and a PostgreSQL database and connects them. (Render charges for the starter web service and database, roughly $7 and $6 a month.)
+3. Optional: in the service's **Environment** tab, set `ANTHROPIC_API_KEY` to turn on Claude features.
+4. Open the `.onrender.com` address Render gives you and **create your account**. The first person to sign up is the only one allowed to; set `ALLOW_SIGNUP=1` if you want to let others create accounts.
+5. **Your domain:** in the service's **Settings → Custom Domains**, add e.g. `books.yourdomain.com`. Render shows a CNAME record; add it at your domain registrar (GoDaddy, Namecheap, Cloudflare…). HTTPS is set up automatically.
+
+Every push to GitHub redeploys the site, and database migrations run on start.
+
+Other hosts (Railway, Fly.io, DigitalOcean, a VPS) work the same way: build the `Dockerfile`, give it a `DATABASE_URL` for a Postgres database, and set `NODE_ENV=production`.
+
+## Run it on your computer
+
+With Docker (includes the database):
+
+```bash
+docker compose up
+```
+
+Then open http://localhost:3000.
+
+Without Docker, you need Node.js 22+ and PostgreSQL:
+
+```bash
+cp .env.example .env
+```
+
+Edit `DATABASE_URL` in `.env` to point at your database, then:
 
 ```bash
 npm install
@@ -16,57 +44,46 @@ npm install
 npm start
 ```
 
-Then open http://localhost:3000.
-
-To try it out, drop the files in `samples/` (fake data) onto the page.
+The files in `samples/` are fake statements to try it with.
 
 ## What it reads
 
 | Format | Notes |
 |---|---|
-| CSV / TSV | Columns are detected automatically: date, description, and either one amount column or separate debit/credit columns. Extra lines at the top of the file are skipped. |
+| CSV / TSV | Columns are detected automatically: date, description, and either one amount column or separate debit/credit columns. Extra lines at the top are skipped. |
 | OFX, QFX, QBO | The "Quicken" / "QuickBooks" download most banks offer. Most reliable format. |
-| PDF | With Claude connected (below), Claude reads the statement itself. Without it, Ledger reads the PDF text, which works when the statement lists one transaction per line. |
+| PDF | With Claude on, Claude reads the statement itself. Without it, Ledger reads the PDF text, which works when each transaction is on its own line. |
 
-Before anything is saved you see a preview of each file. Card statements often show purchases as positive numbers; Ledger guesses when to flip the signs, and you can change it per file.
-
-Importing the same statement twice, or statements that overlap, is safe: duplicates are skipped.
+You see a preview of each file before anything is saved. Card statements often show purchases as positive numbers; Ledger guesses when to flip the signs and you can change it per file. Importing the same statement twice, or overlapping statements, is safe: duplicates are skipped.
 
 ## How sorting works
 
-1. **Your rules** win first. When you change a transaction's category, Ledger offers to make a rule ("always file *blue bottle* as Dining") and re-files everything that matches. You can also add rules by hand.
-2. **Built-in keywords** cover common merchants (Trader Joe's, Uber, Netflix, PG&E, payroll, card payments, and a few hundred more).
-3. **Claude** (optional): the "Sort with Claude" button sends the descriptions still in *Uncategorized* to Claude, and each answer is saved as a rule so next month's statement files itself.
+1. **Your rules** win first. When you change a transaction's category, Ledger offers to make a rule ("always file *blue bottle* as Dining") and re-files everything that matches.
+2. **Built-in keywords** cover common merchants and payees (Trader Joe's, Uber, Netflix, PG&E, payroll, card payments and a few hundred more).
+3. **Claude** (optional): "Sort with Claude" sends the descriptions still in *Uncategorized* to Claude, and saves each answer as a rule so next month's statement sorts itself.
 
-Anything you set by hand is never changed by rules.
-
-**Transfers** (moves between your own accounts and credit card payments) are not counted as spending or income, so paying off your card isn't counted twice.
-
-## Connect Claude (optional)
-
-Sign in with your Anthropic Console account:
-
-```bash
-ant auth login
-```
-
-Or set an API key before starting:
-
-```bash
-export ANTHROPIC_API_KEY=sk-ant-...
-```
-
-Restart `npm start`; it prints `Claude features: on`. By default it uses `claude-opus-5-5`; set `CLAUDE_MODEL` to use another model (for example `claude-haiku-5-5` to keep costs very low). Set `LEDGER_DISABLE_AI=1` to turn it off.
-
-What gets sent: PDF statements you import (only when Claude is on), and the descriptions and amounts of uncategorized transactions when you click "Sort with Claude". Nothing else leaves your machine.
+Categories you set by hand are never changed by rules. **Transfers** (moves between your own accounts, credit card payments) don't count as spending or income, so paying off a card isn't counted twice.
 
 ## Settings
 
 | Variable | Default | |
 |---|---|---|
+| `DATABASE_URL` | none (required) | PostgreSQL connection string. |
+| `NODE_ENV` | | Set `production` online: secure cookies, listens on all interfaces. |
+| `ALLOW_SIGNUP` | off | Only the first account may sign up. `1` lets anyone with the link create an account. |
+| `ANTHROPIC_API_KEY` | | Turns on Claude for PDF reading and sorting. Or run `ant auth login` on your own machine. |
+| `CLAUDE_MODEL` | `claude-opus-5-5` | e.g. `claude-haiku-5-5` to keep costs very low. |
+| `LEDGER_DISABLE_AI` | | `1` turns Claude off even when a key is set. |
 | `PORT` | `3000` | |
-| `HOST` | `127.0.0.1` | Only your computer can open it. Set `0.0.0.0` to reach it from your phone on the same Wi-Fi. There is no login, so don't expose it to the internet. |
-| `LEDGER_DB` | `data/ledger.db` | Back this file up. |
+
+**What goes to Claude** (only when it's on): PDF statements you import, and the descriptions and amounts of uncategorized transactions when you click "Sort with Claude".
+
+## Security
+
+- Passwords are hashed with scrypt; sessions are random tokens stored only as hashes, in httpOnly cookies (Secure in production).
+- Every query is scoped to the signed-in user; the tests check that one account can't read or change another's data.
+- State-changing requests need a custom header (blocks cross-site request forgery); sign-in is rate limited; strict Content-Security-Policy.
+- Forgot your password? With access to the server: `npm run reset-password -- you@example.com` prints a new one.
 
 ## Development
 
@@ -78,8 +95,12 @@ npm run dev
 npm test
 ```
 
-- `server.js`: Express API
+Tests need `TEST_DATABASE_URL` (a throwaway database; the tests wipe it). GitHub Actions runs them on every push.
+
+- `server.js`: Express API and pages
+- `lib/auth.js`: accounts, sessions, CSRF, rate limits
+- `lib/db.js` + `migrations/`: PostgreSQL connection and schema
 - `lib/parse.js`: CSV, OFX and PDF readers
 - `lib/categorize.js`: categories and keyword rules
-- `lib/ai.js`: Claude calls (PDF reading, sorting)
-- `public/`: the web page (plain HTML, CSS and JS, no build step)
+- `lib/ai.js`: Claude calls
+- `public/`: the web pages (plain HTML, CSS and JS, no build step)
