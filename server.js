@@ -12,6 +12,7 @@ import { invoicesRoutes } from './routes/invoices.js';
 import { attachmentsRoutes } from './routes/attachments.js';
 import { checksRoutes } from './routes/checks.js';
 import { squareRoutes, startSquareSync } from './routes/square.js';
+import { accountantRoutes } from './routes/accountant.js';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const pub = path.join(here, 'public');
@@ -48,7 +49,9 @@ export function createApp(pool) {
   const ledger = ledgerRoutes(pool, pass);
   app.use(booksRoutes(pool, pass));
   app.use(ledger);
-  app.use(reportsRoutes(pool, pass));
+  const reports = reportsRoutes(pool, pass);
+  app.use(reports);
+  app.use(accountantRoutes(pool, reports));
   app.use(invoicesRoutes(pool, pass, ledger));
   app.use(attachmentsRoutes(pool));
   app.use(checksRoutes(pool, ledger));

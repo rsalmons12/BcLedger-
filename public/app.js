@@ -541,7 +541,7 @@ export function newBusiness() {
 }
 
 function route() {
-  let view = (location.hash || '#overview').slice(1);
+  let [view, sub] = (location.hash || '#overview').slice(1).split('/');
   if (!ctx.book) view = 'none';
   if (view === 'admin' && !ctx.me.isAdmin) view = 'overview';
   if (!['overview', 'none', ...Object.keys(VIEWS)].includes(view)) view = 'overview';
@@ -555,7 +555,7 @@ function route() {
   $('#noBooks').hidden = true;
   if (view === 'overview') { render(); return; }
   const target = $(`#${view}View`);
-  VIEWS[view].show(target, { view, refreshMe, reload: load, data: () => S.data }).catch(e => { target.innerHTML = `<p class="err">${esc(e.message)}</p>`; });
+  VIEWS[view].show(target, { view, sub, refreshMe, reload: load, data: () => S.data }).catch(e => { target.innerHTML = `<p class="err">${esc(e.message)}</p>`; });
 }
 window.addEventListener('hashchange', route);
 

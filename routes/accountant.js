@@ -1,0 +1,221 @@
+// For the accountant: 1099 tracking and the year-end package.
+import { Router } from 'express';
+import { merchantKey, payeeName } from '../lib/categorize.js';
+import { sendXLSX } from '../lib/table.js';
+import { checkNumber, sendCSV } from './ledger.js';
+import { invoiceStatus } from './invoices.js';
+
+const B = '/api/b/:bookId';
+const r2 = n => Math.round(n * 100) / 100;
+const usd = n => `$${r2(n).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+
+// Categories whose payees can need a 1099, and which form. Rent goes on a 1099-MISC.
+const FORM = { 'Contract labor': 'NEC', 'Legal & professional': 'NEC', 'Repairs & maintenance': 'NEC', 'Rent or lease': 'MISC' };
+// Payments made through 2025: $600. From 2026: $2,000 (adjusted for inflation from 2027 on; check with your accountant).
+export const threshold1099 = year => (Number(year) <= 2025 ? 600 : 2000);
+// Card and payment-app payments are reported by the card company on a 1099-K, not by you.
+const CARD = /\b(card|visa|amex|american express|mastercard|master card|discover|credit|paypal|venmo|cash app|zelle|square)\b/i;
+export const isCardAccount = a => CARD.test(String(a || ''));
+
+const yearOf = q => (/^\d{4}$/.test(String(q)) ? String(q) : String(new Date().getFullYear()));
+
+export function accountantRoutes(pool, reports) {
+  const r = Router();
+  const all = async (sql, params) => (await pool.query(sql, params)).rows;
+
+  // Everyone paid in a 1099 category (or marked "track"), with totals by how they were paid.
+  async function vendors1099(bookId, year) {
+    const [rows, settings] = await Promise.all([
+      all(`SELECT account, description, payee, check_no, category, -amount::float AS paid FROM transactions
+        WHERE book_id = $1 AND date BETWEEN $2 AND $3 AND amount < 0 AND NOT voided`, [bookId, `${year}-01-01`, `${year}-12-31`]),
+      all('SELECT key, status, w9 FROM vendors WHERE book_id = $1', [bookId]),
+    ]);
+    const set = Object.fromEntries(settings.map(s => [s.key, s]));
+    const limit = threshold1099(year);
+    const groups = new Map();
+    const unnamed = { count: 0, total: 0 };
+    for (const t of rows) {
+      const isCheck = !t.payee && !t.check_no && checkNumber(t.description);
+      const key = merchantKey(t.payee || t.description);
+      const tracked = set[key]?.status === 'track';
+      if (!FORM[t.category] && !tracked) continue;
+      if (isCheck) { unnamed.count++; unnamed.total = r2(unnamed.total + t.paid); continue; }
+      let g = groups.get(key);
+      if (!g) groups.set(key, g = { key, name: '', fromPayee: false, nec: 0, misc: 0, card: 0, count: 0, categories: new Set() });
+      if (t.payee && !g.fromPayee) { g.name = t.payee; g.fromPayee = true; }
+      if (!g.name || (!g.fromPayee && payeeName(t.description).length < g.name.length)) g.name = payeeName(t.description);
+      g.count++;
+      g.categories.add(t.category);
+      if (isCardAccount(t.account)) g.card = r2(g.card + t.paid);
+      else if (FORM[t.category] === 'MISC') g.misc = r2(g.misc + t.paid);
+      else g.nec = r2(g.nec + t.paid);
+    }
+    const vendors = [...groups.values()].map(g => {
+      const s = set[g.key] || { status: 'auto', w9: false };
+      const over = g.nec >= limit || g.misc >= limit;
+      const forms = [g.nec >= limit && '1099-NEC', g.misc >= limit && '1099-MISC'].filter(Boolean);
+      return { key: g.key, name: g.name, nec: g.nec, misc: g.misc, card: g.card, total: r2(g.nec + g.misc), count: g.count, categories: [...g.categories],
+        status: s.status, w9: s.w9, needs: over && s.status !== 'exempt', forms };
+    }).sort((a, b) => b.needs - a.needs || b.total - a.total);
+    return { year, threshold: limit, vendors, unnamedChecks: unnamed,
+      needCount: vendors.filter(v => v.needs).length, missingW9: vendors.filter(v => v.needs && !v.w9).length };
+  }
+
+  r.get(`${B}/reports/1099`, async (req, res) => {
+    const rep = await vendors1099(req.book.id, yearOf(req.query.year));
+    const rows = rep.vendors.map(v => ({ ...v, form: v.forms.join(', ') || (v.status === 'exempt' ? 'Not needed' : `Under $${rep.threshold.toLocaleString()}`),
+      w9text: v.w9 ? 'Yes' : 'No', cats: v.categories.join(', ') }));
+    const cols = [['Paid to', 'name', 30], ['Form', 'form', 20], ['Services (NEC)', 'nec', 15], ['Rent (MISC)', 'misc', 15], ['Paid by card (1099-K, not yours)', 'card', 18],
+      ['W-9 received', 'w9text', 12], ['Payments', 'count', 10], ['Categories', 'cats', 34]];
+    if (req.query.format === 'csv') return sendCSV(res, `${req.book.name} 1099 vendors ${rep.year}.csv`, cols.map(c => c[0]), rows.map(v => cols.map(([, k]) => (typeof v[k] === 'number' && k !== 'count' ? v[k].toFixed(2) : v[k]))));
+    if (req.query.format === 'xlsx') return sendXLSX(res, `${req.book.name} 1099 vendors ${rep.year}.xlsx`, [sheet1099(rep, rows, cols)]);
+    res.json(rep);
+  });
+
+  const sheet1099 = (rep, rows, cols) => ({ name: `1099s ${rep.year}`, rows,
+    columns: cols.map(([header, key, width]) => ({ header, key, width, money: ['nec', 'misc', 'card'].includes(key) })) });
+
+  // Mark a payee as needing a 1099 (track), not needing one (exempt), and whether the W-9 is in.
+  r.post(`${B}/vendors`, async (req, res) => {
+    const key = String(req.body?.key || '').trim().slice(0, 80);
+    if (!key) return res.status(400).json({ error: 'Which payee?' });
+    const status = ['auto', 'track', 'exempt'].includes(req.body?.status) ? req.body.status : null;
+    const w9 = typeof req.body?.w9 === 'boolean' ? req.body.w9 : null;
+    await pool.query(`INSERT INTO vendors (book_id, key, status, w9) VALUES ($1, $2, COALESCE($3, 'auto'), COALESCE($4, false))
+      ON CONFLICT (book_id, key) DO UPDATE SET status = COALESCE($3, vendors.status), w9 = COALESCE($4, vendors.w9), updated_at = now()`,
+    [req.book.id, key, status, w9]);
+    res.json({ ok: true });
+  });
+
+  // What still needs doing before the books go to the accountant.
+  async function readiness(bookId, year) {
+    const from = `${year}-01-01`, to = `${year}-12-31`;
+    const [[unc], [outst], bank, [noRcpt], accts, invs, v] = await Promise.all([
+      all(`SELECT COUNT(*)::int n, COALESCE(SUM(ABS(amount)), 0)::float total FROM transactions
+        WHERE book_id = $1 AND date BETWEEN $2 AND $3 AND category = 'Uncategorized' AND NOT voided`, [bookId, from, to]),
+      all(`SELECT COUNT(*)::int n, COALESCE(SUM(-amount), 0)::float total FROM transactions
+        WHERE book_id = $1 AND check_no IS NOT NULL AND cleared_on IS NULL AND NOT voided AND date <= $2`, [bookId, to]),
+      all(`SELECT description FROM transactions WHERE book_id = $1 AND date BETWEEN $2 AND $3 AND check_no IS NULL AND COALESCE(payee, '') = '' AND amount < 0 AND NOT voided`, [bookId, from, to]),
+      all(`SELECT COUNT(*)::int n FROM transactions t WHERE book_id = $1 AND date BETWEEN $2 AND $3 AND amount <= -75 AND NOT voided
+        AND category NOT IN ('Transfers', 'Wages', 'Taxes & licenses', 'Bank fees')
+        AND NOT EXISTS (SELECT 1 FROM attachments a WHERE a.book_id = t.book_id AND a.transaction_id = t.id)`, [bookId, from, to]),
+      all(`SELECT account, ARRAY_AGG(DISTINCT EXTRACT(MONTH FROM date)::int) months, COUNT(*)::int n FROM transactions
+        WHERE book_id = $1 AND date BETWEEN $2 AND $3 AND NOT voided GROUP BY account ORDER BY account`, [bookId, from, to]),
+      all(`SELECT i.status, i.due_date::text, COALESCE((SELECT SUM(quantity * unit_price) FROM invoice_lines l WHERE l.invoice_id = i.id), 0)::float total,
+        COALESCE((SELECT SUM(amount) FROM invoice_payments p WHERE p.invoice_id = i.id), 0)::float paid
+        FROM invoices i WHERE i.book_id = $1 AND i.issue_date <= $2 AND i.status <> 'void'`, [bookId, to]),
+      vendors1099(bookId, year),
+    ]);
+    const unkeyed = bank.filter(t => checkNumber(t.description)).length;
+    const now = new Date(), cur = String(now.getFullYear());
+    const lastMonth = year < cur ? 12 : year === cur ? now.getMonth() : 0; // this month's statement isn't out yet
+    const accounts = accts.map(a => {
+      const have = new Set(a.months);
+      const first = Math.min(...a.months);
+      const missing = [];
+      for (let m = first; m <= lastMonth; m++) if (!have.has(m)) missing.push(m);
+      return { account: a.account, count: a.n, months: a.months.sort((x, y) => x - y), missing };
+    });
+    const open = invs.filter(i => i.total - i.paid > 0.004);
+    const items = [
+      { key: 'uncategorized', ok: !unc.n, title: unc.n ? `${unc.n} transaction${unc.n === 1 ? ' still needs' : 's still need'} a category` : 'Every transaction has a category',
+        detail: unc.n ? `${usd(unc.total)} in total. Uncategorized money isn't counted as a deduction.` : '', link: '#overview' },
+      { key: 'statements', ok: accounts.every(a => !a.missing.length) && accounts.length > 0,
+        title: !accounts.length ? 'No statements for this year yet' : accounts.some(a => a.missing.length) ? 'Some months are missing a statement' : 'Every account has every month',
+        detail: accounts.filter(a => a.missing.length).map(a => `${a.account}: no transactions in ${a.missing.map(m => MON[m - 1]).join(', ')}`).join('. '), link: '#overview' },
+      { key: 'checks', ok: !unkeyed, title: unkeyed ? `${unkeyed} check${unkeyed === 1 ? '' : 's'} on bank statements with no payee` : 'Every check has a payee',
+        detail: unkeyed ? 'The bank only shows the check number. Key in who it was written to so it lands in the right category and on the 1099 list.' : '', link: '#checks' },
+      { key: 'outstanding', ok: !outst.n, info: true, title: outst.n ? `${outst.n} check${outst.n === 1 ? '' : 's'} written but not cashed by Dec 31` : 'No uncashed checks',
+        detail: outst.n ? `${usd(outst.total)}. Your accountant will want this for the bank reconciliation.` : '', link: '#checks' },
+      { key: '1099', ok: !v.missingW9, title: v.needCount ? `${v.needCount} payee${v.needCount === 1 ? '' : 's'} need a 1099${v.missingW9 ? `, ${v.missingW9} without a W-9 yet` : ''}` : 'No one needs a 1099 so far',
+        detail: v.needCount ? `1099s are due to the payee and the IRS by January 31. Threshold for ${year}: $${v.threshold.toLocaleString()}.` : '', link: '#reports/1099' },
+      { key: 'receipts', ok: !noRcpt.n, info: true, title: noRcpt.n ? `${noRcpt.n} expense${noRcpt.n === 1 ? '' : 's'} of $75 or more without a receipt` : 'Receipts are attached to every expense of $75 or more',
+        detail: noRcpt.n ? 'Not required for every expense, but receipts back up meals, travel, gifts and anything an auditor might ask about.' : '', link: '#documents' },
+      { key: 'invoices', ok: true, info: true, title: open.length ? `${open.length} invoice${open.length === 1 ? '' : 's'} not fully paid` : 'No unpaid invoices',
+        detail: open.length ? `${usd(open.reduce((s, i) => s + i.total - i.paid, 0))} owed to you.` : '', link: '#invoices' },
+    ];
+    return { year, items, accounts, ready: items.filter(i => !i.info).every(i => i.ok) };
+  }
+
+  r.get(`${B}/reports/year-end`, async (req, res) => {
+    const year = yearOf(req.query.year);
+    if (req.query.format === 'xlsx') return packageXLSX(req, res, year);
+    res.json(await readiness(req.book.id, year));
+  });
+
+  // One workbook with everything the accountant usually asks for.
+  async function packageXLSX(req, res, year) {
+    const bookId = req.book.id, from = `${year}-01-01`, to = `${year}-12-31`;
+    const [ready, pnl, tax, v, txs, checks, invoices, files, cats] = await Promise.all([
+      readiness(bookId, year), reports.pnl(bookId, from, to, 'month'), reports.taxSummary(bookId, year), vendors1099(bookId, year),
+      all(`SELECT t.date::text, t.description, t.payee, t.amount::float, t.category, t.account, t.check_no, t.note,
+          (SELECT string_agg(a.filename, ', ') FROM attachments a WHERE a.book_id = t.book_id AND a.transaction_id = t.id) AS receipt
+        FROM transactions t WHERE t.book_id = $1 AND t.date BETWEEN $2 AND $3 AND NOT t.voided ORDER BY t.date, t.created_at`, [bookId, from, to]),
+      all(`SELECT check_no, date::text, payee, -amount::float AS amount, category, note, account, cleared_on::text AS cleared,
+          CASE WHEN voided THEN 'Void' WHEN cleared_on IS NOT NULL THEN 'Cleared' ELSE 'Outstanding' END AS status
+        FROM transactions WHERE book_id = $1 AND check_no IS NOT NULL AND (date BETWEEN $2 AND $3 OR (cleared_on IS NULL AND date <= $3 AND NOT voided)) ORDER BY date, check_no`, [bookId, from, to]),
+      all(`SELECT i.*, i.issue_date::text, i.due_date::text, c.name AS customer,
+          COALESCE((SELECT SUM(quantity * unit_price) FROM invoice_lines l WHERE l.invoice_id = i.id), 0)::float AS total,
+          COALESCE((SELECT SUM(amount) FROM invoice_payments p WHERE p.invoice_id = i.id AND p.date <= $3), 0)::float AS paid
+        FROM invoices i LEFT JOIN customers c ON c.id = i.customer_id WHERE i.book_id = $1 AND i.issue_date <= $3
+          AND (i.issue_date >= $2 OR i.status <> 'void') ORDER BY i.issue_date, i.number`, [bookId, from, to]),
+      all(`SELECT a.filename, a.kind, a.created_at::date::text AS uploaded, t.date::text AS tx_date, t.description AS tx, t.amount::float AS tx_amount
+        FROM attachments a LEFT JOIN transactions t ON t.book_id = a.book_id AND t.id = a.transaction_id
+        WHERE a.book_id = $1 AND (t.date BETWEEN $2 AND $3 OR (t.id IS NULL AND EXTRACT(YEAR FROM a.created_at) = $4))
+        ORDER BY COALESCE(t.date, a.created_at::date)`, [bookId, from, to, Number(year)]),
+      all('SELECT name, tax_line FROM categories WHERE book_id = $1', [bookId]),
+    ]);
+    const taxLine = Object.fromEntries(cats.map(c => [c.name, c.tax_line]));
+    const b = req.book;
+    const months = pnl.periods;
+    const pl = (label, values, bold) => ({ label, _bold: bold, ...Object.fromEntries([...months, 'total'].map(k => [k, values[k] ?? 0])) });
+    const openInv = invoices.filter(i => i.status !== 'void' && i.total - i.paid > 0.004);
+    const sheets = [
+      { name: 'Summary', columns: [{ header: `${b.legal_name || b.name}: year-end package for ${year}`, key: 'a', width: 46 }, { header: '', key: 'b', width: 60 }],
+        rows: [
+          { a: 'Business', b: b.legal_name || b.name }, ...(b.address ? [{ a: 'Address', b: b.address.replace(/\n/g, ', ') }] : []),
+          { a: 'Tax year', b: year }, { a: 'Prepared', b: `${new Date().toISOString().slice(0, 10)} by Ledger. Figures are from the books as kept; not a tax return.` }, {},
+          { a: 'Gross income', b: usd(tax.grossIncome), _bold: true }, { a: 'Deductions (meals at 50%)', b: usd(tax.deductions), _bold: true },
+          { a: 'Net profit', b: usd(tax.netProfit), _bold: true }, {},
+          { a: 'Accounts in these books', _bold: true }, ...ready.accounts.map(a => ({ a: a.account, b: `${a.count} transactions${a.missing.length ? `; nothing in ${a.missing.map(m => MON[m - 1]).join(', ')}` : ''}` })), {},
+          { a: 'Checklist', _bold: true }, ...ready.items.map(i => ({ a: `${i.ok ? 'Done' : i.info ? 'Note' : 'To do'}: ${i.title}`, b: i.detail })), {},
+          { a: 'Sheets in this file', _bold: true },
+          ...[['Profit & loss', 'Income and expenses by month'], ['Schedule C', 'Totals by tax form line'], ['Transactions', `Every transaction in ${year}, with category and receipt`],
+            ['Uncategorized', 'Transactions still to sort'], ['Checks', 'Check register, including checks not yet cashed'], ['Invoices', 'Invoices and what was paid by Dec 31'],
+            ['1099s', 'Payees who may need a 1099-NEC or 1099-MISC'], ['Receipts', 'Receipt and document files']].map(([a, d]) => ({ a, b: d })),
+        ] },
+      { name: 'Profit & loss', columns: [{ header: `${b.name}: ${year}`, key: 'label', width: 30 }, ...months.map(k => ({ header: MON[+k.slice(5) - 1], key: k, money: true, width: 12 })), { header: 'Total', key: 'total', money: true }],
+        rows: [{ label: 'Income', _bold: true }, ...pnl.income.map(c => pl(c.name, { ...c.values, total: c.total })), pl('Total income', pnl.totals.income, true), {},
+          { label: 'Expenses', _bold: true }, ...pnl.expenses.map(c => pl(c.name, { ...c.values, total: c.total })), pl('Total expenses', pnl.totals.expenses, true), {},
+          pl('Net profit', pnl.totals.net, true)] },
+      { name: 'Schedule C', columns: [{ header: 'Schedule C line', key: 'line', width: 44 }, { header: 'Categories', key: 'cats', width: 40 }, { header: 'Amount', key: 'amount', money: true }, { header: 'Deductible', key: 'deductible', money: true }],
+        rows: [...tax.lines.map(l => ({ line: l.line, cats: l.categories.join(', '), amount: l.amount, deductible: l.kind === 'income' ? null : l.deductible })), {},
+          { line: 'Gross income', amount: tax.grossIncome, _bold: true }, { line: 'Deductions', deductible: tax.deductions, _bold: true }, { line: 'Net profit', amount: tax.netProfit, _bold: true }] },
+      txSheet('Transactions', txs, taxLine),
+      txSheet('Uncategorized', txs.filter(t => t.category === 'Uncategorized'), taxLine),
+      { name: 'Checks', rows: checks, columns: [['Check #', 'check_no', 10], ['Date', 'date', 13], ['Pay to', 'payee', 30], ['Amount', 'amount', 14], ['Category', 'category', 24],
+        ['Memo', 'note', 28], ['Account', 'account', 16], ['Status', 'status', 13], ['Cleared', 'cleared', 13]].map(([header, key, width]) => ({ header, key, width, money: key === 'amount', date: key === 'date' || key === 'cleared' })) },
+      { name: 'Invoices', rows: [...invoices.map(i => ({ ...i, balance: r2(i.total - i.paid), state: STATE[invoiceStatus(i, i.total, i.paid)] })), {},
+        { number: 'Owed to you at Dec 31', balance: r2(openInv.reduce((s, i) => s + i.total - i.paid, 0)), _bold: true }],
+        columns: [['Invoice #', 'number', 22], ['Customer', 'customer', 28], ['Issued', 'issue_date', 13], ['Due', 'due_date', 13], ['Status', 'state', 12],
+          ['Total', 'total', 14], ['Paid by Dec 31', 'paid', 15], ['Balance', 'balance', 14]].map(([header, key, width]) => ({ header, key, width, money: ['total', 'paid', 'balance'].includes(key), date: key.endsWith('_date') })) },
+      { name: '1099s', rows: [...v.vendors.map(x => ({ ...x, form: x.forms.join(', ') || (x.status === 'exempt' ? 'Not needed' : `Under $${v.threshold.toLocaleString()}`), w9text: x.w9 ? 'Yes' : 'No', cats: x.categories.join(', ') })),
+        ...(v.unnamedChecks.count ? [{}, { name: `${v.unnamedChecks.count} check(s) with no payee keyed in`, nec: v.unnamedChecks.total }] : []), {},
+        { name: `Threshold for ${year}: $${v.threshold.toLocaleString()}. Card payments are reported by the card company (1099-K).` }],
+        columns: [['Paid to', 'name', 34], ['Form', 'form', 20], ['Services (NEC)', 'nec', 15], ['Rent (MISC)', 'misc', 15], ['Paid by card', 'card', 14], ['W-9 received', 'w9text', 12], ['Categories', 'cats', 34]]
+          .map(([header, key, width]) => ({ header, key, width, money: ['nec', 'misc', 'card'].includes(key) })) },
+      { name: 'Receipts', rows: files, columns: [['File', 'filename', 34], ['Type', 'kind', 10], ['Uploaded', 'uploaded', 13], ['Transaction date', 'tx_date', 15], ['Transaction', 'tx', 40], ['Amount', 'tx_amount', 14]]
+        .map(([header, key, width]) => ({ header, key, width, money: key === 'tx_amount', date: key === 'uploaded' || key === 'tx_date' })) },
+    ];
+    await sendXLSX(res, `${b.name} year-end ${year}.xlsx`, sheets);
+  }
+
+  const txSheet = (name, rows, taxLine) => ({ name, rows: rows.map(t => ({ ...t, line: taxLine[t.category] || '' })),
+    columns: [['Date', 'date', 13], ['Description', 'description', 42], ['Pay to', 'payee', 22], ['Amount', 'amount', 14], ['Category', 'category', 24], ['Tax line', 'line', 30],
+      ['Account', 'account', 18], ['Check #', 'check_no', 9], ['Note', 'note', 24], ['Receipt', 'receipt', 26]].map(([header, key, width]) => ({ header, key, width, money: key === 'amount', date: key === 'date' })) });
+
+  return r;
+}
+
+const MON = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+const STATE = { draft: 'Draft', sent: 'Sent', partial: 'Partly paid', overdue: 'Overdue', paid: 'Paid', void: 'Void' };

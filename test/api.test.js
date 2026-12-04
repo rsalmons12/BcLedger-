@@ -408,3 +408,66 @@ test('reports with unusual headings are still read from their data', async () =>
   assert.equal(p.rows[1].category, 'Contract labor');
   assert.equal(p.rows[0].description, 'Staples · printer paper');
 });
+
+test('1099s and the year-end package', { skip }, async () => {
+  const a = S.a;
+  const book = (await a('/api/books', { json: { name: 'Builder Co' } })).data.book?.id ?? (await a('/api/me')).data.books.find(b => b.name === 'Builder Co').id;
+  const B = `/api/b/${book}`;
+  const csv = ['Date,Description,Amount',
+    '2026-02-01,JOE ELECTRIC LLC payment,-1500', '2026-05-01,JOE ELECTRIC LLC payment,-900',   // $2,400 by bank: needs a 1099-NEC
+    '2026-03-01,Smith Law Office,-2500',                                                     // lawyer: needs one
+    '2026-03-02,Handy Andy repairs,-300',                                                    // under $2,000
+    '2026-04-01,CHECK 3001,-2200',                                                           // check with no payee
+    '2026-04-02,Staples,-50', '2026-04-03,Client deposit,5000'].join('\n');
+  const form = new FormData(); form.append('files', new Blob([csv]), 'operating checking.csv');
+  const prev = (await a(`${B}/preview`, { form })).data.files;
+  for (const r of prev[0].rows) if (/JOE/.test(r.description)) r.category = 'Contract labor';
+  prev[0].rows.find(r => /CHECK 3001/.test(r.description)).category = 'Contract labor';
+  assert.equal((await a(`${B}/import`, { json: { files: prev } })).status, 200);
+  // A card payment to the same contractor doesn't count toward the 1099
+  const card = new FormData(); card.append('files', new Blob(['Date,Description,Amount\n2026-06-01,JOE ELECTRIC LLC,-700\n']), 'visa card.csv');
+  const cp = (await a(`${B}/preview`, { form: card })).data.files; cp[0].flip = false; cp[0].rows[0].category = 'Contract labor';
+  await a(`${B}/import`, { json: { files: cp } });
+
+  let r = (await a(`${B}/reports/1099?year=2026`)).data;
+  assert.equal(r.threshold, 2000);
+  assert.equal((await a(`${B}/reports/1099?year=2025`)).data.threshold, 600);
+  const joe = r.vendors.find(v => v.key === 'joe electric');
+  assert.deepEqual([joe.nec, joe.card, joe.needs, joe.forms], [2400, 700, true, ['1099-NEC']]);
+  assert.equal(r.vendors.find(v => /smith/.test(v.key)).needs, true);
+  assert.equal(r.vendors.find(v => /handy/.test(v.key)).needs, false);
+  assert.ok(!r.vendors.some(v => /staples/.test(v.key)), 'supplies are not on the list');
+  assert.deepEqual(r.unnamedChecks, { count: 1, total: 2200 });
+  assert.equal(r.missingW9, 2);
+
+  // W-9 in for Joe, the law firm is marked not needed
+  await a(`${B}/vendors`, { json: { key: 'joe electric', w9: true } });
+  await a(`${B}/vendors`, { json: { key: r.vendors.find(v => /smith/.test(v.key)).key, status: 'exempt' } });
+  r = (await a(`${B}/reports/1099?year=2026`)).data;
+  assert.deepEqual([r.needCount, r.missingW9], [1, 0]);
+  assert.equal(r.vendors.find(v => v.key === 'joe electric').w9, true);
+
+  // Keying in the check moves it onto a payee
+  await a(`${B}/checks`, { json: { check_no: '3001', date: '2026-04-01', payee: 'Handy Andy', amount: 2200, category: 'Contract labor' } });
+  r = (await a(`${B}/reports/1099?year=2026`)).data;
+  assert.equal(r.unnamedChecks.count, 0);
+  assert.equal(r.vendors.find(v => /handy/.test(v.key)).needs, true, '300 + 2,200 by check');
+
+  const ready = (await a(`${B}/reports/year-end?year=2026`)).data;
+  const item = k => ready.items.find(i => i.key === k);
+  assert.equal(item('uncategorized').ok, true);
+  assert.equal(item('1099').ok, false, 'Handy Andy has no W-9');
+  assert.match(item('statements').title, /missing/);
+  assert.equal(ready.ready, false);
+
+  const pkg = await a(`${B}/reports/year-end?year=2026&format=xlsx`);
+  assert.equal(pkg.status, 200);
+  const { default: ExcelJS } = await import('exceljs');
+  const wb = new ExcelJS.Workbook(); await wb.xlsx.load(pkg.buf);
+  assert.deepEqual(wb.worksheets.map(w => w.name), ['Summary', 'Profit & loss', 'Schedule C', 'Transactions', 'Uncategorized', 'Checks', 'Invoices', '1099s', 'Receipts']);
+  assert.equal(wb.getWorksheet('Transactions').actualRowCount, 9);
+  assert.match(String(wb.getWorksheet('1099s').getRow(2).getCell(1).value), /Joe Electric|Handy Andy/i);
+
+  // Changes need the app's request header, like every other change
+  assert.equal((await a(`${B}/vendors`, { json: { key: 'x' }, csrf: false })).status, 403);
+});

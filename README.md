@@ -72,6 +72,14 @@ The files in `samples/` are fake statements to try it with.
 - **Budgets**: a monthly amount per category; the overview flags anything over.
 - **Receipts & checks**: drop photos or PDFs. With Claude connected, Ledger reads the vendor, date and total (or check number, payee and amount) and finds the matching bank transaction. Cash receipts can become expenses in one click. Any other file (Excel, CSV, Word, contracts) can be stored too, and spreadsheets can be looked at without downloading them.
 
+## For your accountant
+
+The **Reports** tab starts with a year-end checklist and a **Download year-end package** button. The package is one Excel file with a summary, profit & loss by month, Schedule C totals, every transaction (with its tax line and receipt), uncategorized items, the check register, invoices and what was owed at December 31, the 1099 list and the receipt files. You can also add your CPA under Business & people with **Viewer** access.
+
+The checklist flags what's left to do: transactions without a category, months with no statement, bank checks with no payee, uncashed checks, payees who need a 1099 or a W-9, and expenses of $75 or more without a receipt.
+
+**1099s**: Ledger totals what you paid each payee in Contract labor, Legal & professional, Repairs & maintenance (1099-NEC) and Rent or lease (1099-MISC). Payments from card or PayPal-type accounts are left out because the card company reports them (1099-K). The threshold is $600 for payments made through 2025 and $2,000 from 2026 on. Mark payees as "Not needed (corporation)" or "Count all their payments", and tick when the W-9 is in. Ledger doesn't file 1099s or tax returns; your accountant or tax software does that.
+
 ## Spreadsheets in and out
 
 - **Any report gets sorted**: drop an expense report, sales report, payroll summary or QuickBooks export on the Overview tab, as CSV or Excel. Ledger finds the date, description and amount columns, even under headings like "When" or "Total". If the report has its own Category column, each line goes into the matching bucket. If Ledger picks the wrong column, open "Columns" in the preview and choose the right ones.

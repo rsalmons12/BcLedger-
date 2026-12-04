@@ -1,5 +1,5 @@
 // Profit & Loss and the Schedule C tax summary.
-import { $, $$, esc, fmt, monthName, api, B } from './lib.js';
+import { $, $$, esc, fmt, monthName, api, B, can, toast } from './lib.js';
 
 const y = new Date().getFullYear();
 const pad = n => String(n).padStart(2, '0');
@@ -11,13 +11,22 @@ const PRESETS = {
   'Last 12 months': [new Date(Date.UTC(y, new Date().getMonth() - 11, 1)).toISOString().slice(0, 10), new Date(Date.UTC(y, new Date().getMonth() + 1, 0)).toISOString().slice(0, 10)],
   'All time': ['2000-01-01', `${y + 1}-12-31`],
 };
-const st = { preset: 'This year', from: PRESETS['This year'][0], to: PRESETS['This year'][1], by: 'month', year: String(y) };
+// Tax season (Jan to Apr) is about last year's books.
+const st = { preset: 'This year', from: PRESETS['This year'][0], to: PRESETS['This year'][1], by: 'month', year: String(new Date().getMonth() < 4 ? y - 1 : y) };
 
 const colName = k => k === 'total' ? 'Total' : /^\d{4}-\d{2}$/.test(k) ? monthName(k, true) : k.replace('-', ' ');
 
-export async function show(el) {
+export async function show(el, opts = {}) {
   el.innerHTML = `
     <div class="viewhead"><h1>Reports</h1></div>
+    <div class="panel cpa" id="sec-cpa">
+      <div class="ph"><h2>For your accountant</h2>
+        <span class="dl"><select id="tyear" aria-label="Tax year">${[-1, 0, 1, 2, 3].map(i => y - i).map(v => `<option${String(v) === st.year ? ' selected' : ''}>${v}</option>`).join('')}</select>
+        <a class="btn primary" id="yepkg">Download year-end package</a></span></div>
+      <p class="hint">One Excel file with the profit &amp; loss, Schedule C summary, every transaction, checks, invoices, 1099 list and receipts. Send it to your CPA,
+        or <a href="#settings">give them their own login</a> with "Viewer" access so they can look for themselves.</p>
+      <div id="ready"></div>
+    </div>
     <div class="panel">
       <div class="ph"><h2>Profit &amp; loss</h2><span class="dl"><a class="btn ghost" id="pnlxlsx">Excel</a><a class="btn ghost" id="pnlcsv">CSV</a></span></div>
       <div class="toolbar">
@@ -29,9 +38,12 @@ export async function show(el) {
     </div>
     <div class="panel">
       <div class="ph"><h2>Tax summary (Schedule C)</h2><span class="dl"><a class="btn ghost" id="taxxlsx">Excel</a><a class="btn ghost" id="taxcsv">CSV</a></span></div>
-      <div class="toolbar"><select id="tyear" aria-label="Tax year">${[0, 1, 2, 3].map(i => `<option${String(y - i) === st.year ? ' selected' : ''}>${y - i}</option>`).join('')}</select>
-        <span class="hint">A starting point for you or your accountant. Meals count at 50%. Not tax advice.</span></div>
+      <p class="hint">For the tax year chosen above. A starting point for you or your accountant. Meals count at 50%. Not tax advice.</p>
       <div id="tax"></div>
+    </div>
+    <div class="panel" id="sec-1099">
+      <div class="ph"><h2>1099s for contractors</h2><span class="dl"><a class="btn ghost" id="t99xlsx">Excel</a><a class="btn ghost" id="t99csv">CSV</a></span></div>
+      <div id="t99"></div>
     </div>`;
   const sync = () => {
     $('#rfrom', el).value = st.from; $('#rto', el).value = st.to;
@@ -39,14 +51,18 @@ export async function show(el) {
     $('#taxcsv', el).href = B(`/reports/tax?year=${st.year}&format=csv`);
     $('#pnlxlsx', el).href = B(`/reports/pnl?from=${st.from}&to=${st.to}&by=${st.by}&format=xlsx`);
     $('#taxxlsx', el).href = B(`/reports/tax?year=${st.year}&format=xlsx`);
+    $('#t99xlsx', el).href = B(`/reports/1099?year=${st.year}&format=xlsx`);
+    $('#t99csv', el).href = B(`/reports/1099?year=${st.year}&format=csv`);
+    $('#yepkg', el).href = B(`/reports/year-end?year=${st.year}&format=xlsx`);
   };
   $('#rpreset', el).onchange = e => { st.preset = e.target.value; if (PRESETS[st.preset]) [st.from, st.to] = PRESETS[st.preset]; sync(); pnl(el); };
   $('#rfrom', el).onchange = e => { st.from = e.target.value; st.preset = 'Custom'; $('#rpreset', el).value = 'Custom'; sync(); pnl(el); };
   $('#rto', el).onchange = e => { st.to = e.target.value; st.preset = 'Custom'; $('#rpreset', el).value = 'Custom'; sync(); pnl(el); };
   $('#rby', el).onchange = e => { st.by = e.target.value; sync(); pnl(el); };
-  $('#tyear', el).onchange = e => { st.year = e.target.value; sync(); tax(el); };
+  $('#tyear', el).onchange = e => { st.year = e.target.value; sync(); tax(el); ready(el); t99(el); };
   sync();
-  await Promise.all([pnl(el), tax(el)]);
+  await Promise.all([pnl(el), tax(el), ready(el), t99(el)]);
+  if (opts.sub) $(`#sec-${opts.sub}`, el)?.scrollIntoView({ block: 'start' });
 }
 
 async function pnl(el) {
@@ -83,4 +99,47 @@ async function tax(el) {
       <tbody>${r.lines.map(l => `<tr><th scope="row">${esc(l.line)}</th><td>${esc(l.categories.join(', '))}</td><td class="num">${fmt(l.amount)}</td><td class="num">${l.kind === 'income' ? '' : fmt(l.deductible)}</td></tr>`).join('')
         || '<tr><td colspan="4" class="hint">Nothing recorded for this year.</td></tr>'}</tbody>
     </table></div>`;
+}
+
+// The checklist before the books go to the accountant.
+async function ready(el) {
+  const r = await api(B(`/reports/year-end?year=${st.year}`));
+  $('#ready', el).innerHTML = `
+    <p class="readyline ${r.ready ? 'ok' : ''}">${r.ready ? `The ${r.year} books look ready to send.` : `A few things to finish before sending the ${r.year} books:`}</p>
+    <ul class="checklist">${r.items.map(i => `<li class="${i.ok ? 'ok' : i.info ? 'info' : 'todo'}">
+      <span class="mark" aria-hidden="true">${i.ok ? '✓' : i.info ? 'i' : '!'}</span>
+      <div><b>${esc(i.title)}</b>${i.detail ? `<div class="sub">${esc(i.detail)}</div>` : ''}</div>
+      ${!i.ok && i.link ? `<a href="${i.link}">${i.link === '#reports/1099' ? 'See list' : 'Fix'}</a>` : ''}</li>`).join('')}</ul>`;
+  $$('#ready a[href="#reports/1099"]', el).forEach(a => a.onclick = e => { e.preventDefault(); $('#sec-1099', el).scrollIntoView({ behavior: 'smooth' }); });
+}
+
+// Who may need a 1099, and whether their W-9 is in.
+async function t99(el) {
+  const r = await api(B(`/reports/1099?year=${st.year}`));
+  const edit = can('write');
+  const limit = `$${r.threshold.toLocaleString()}`;
+  $('#t99', el).innerHTML = `
+    <p class="hint">Anyone you paid ${limit} or more in ${r.year} for services (contract labor, legal and professional, repairs) or rent needs a 1099 by January 31.
+      Ledger totals checks, bank transfers and cash. Card and PayPal payments don't count: the card company reports those. Corporations usually don't get one, except lawyers.
+      Ask each payee for a W-9 before you pay them. Not tax advice: your accountant has the final word.</p>
+    ${r.unnamedChecks.count ? `<p class="warnline">${r.unnamedChecks.count} check${r.unnamedChecks.count === 1 ? '' : 's'} (${fmt(r.unnamedChecks.total)}) in these categories have no payee, so they can't be counted for anyone. <a href="#checks">Key in who they were written to</a></p>` : ''}
+    <div class="scroll"><table class="report t99">
+      <thead><tr><th>Paid to</th><th></th><th class="num">Services</th><th class="num">Rent</th><th class="num">By card</th><th>Needs a 1099?</th><th>W-9</th></tr></thead>
+      <tbody>${r.vendors.map(v => `<tr data-key="${esc(v.key)}" class="${v.needs ? 'need' : ''}">
+        <th scope="row">${esc(v.name)}<div class="sub">${esc(v.categories.join(', '))} · ${v.count} payment${v.count === 1 ? '' : 's'}</div></th>
+        <td>${v.needs ? `<span class="state overdue">${v.forms.join(' + ')}</span>` : v.status === 'exempt' ? '<span class="hint">Not needed</span>' : `<span class="hint">Under ${limit}</span>`}</td>
+        <td class="num">${v.nec ? fmt(v.nec) : '<span class="hint">–</span>'}</td><td class="num">${v.misc ? fmt(v.misc) : '<span class="hint">–</span>'}</td>
+        <td class="num">${v.card ? fmt(v.card) : '<span class="hint">–</span>'}</td>
+        <td>${edit ? `<select data-status aria-label="Needs a 1099?">
+            <option value="auto"${v.status === 'auto' ? ' selected' : ''}>Ledger decides</option>
+            <option value="exempt"${v.status === 'exempt' ? ' selected' : ''}>Not needed (corporation)</option>
+            <option value="track"${v.status === 'track' ? ' selected' : ''}>Count all their payments</option></select>` : esc({ auto: 'Ledger decides', exempt: 'Not needed', track: 'Count all payments' }[v.status])}</td>
+        <td>${edit ? `<label class="w9"><input type="checkbox" data-w9${v.w9 ? ' checked' : ''}> Received</label>` : v.w9 ? 'Received' : '<span class="hint">No</span>'}</td>
+      </tr>`).join('') || `<tr><td colspan="7" class="hint">No payments to contractors, lawyers, repair companies or landlords in ${r.year}.</td></tr>`}</tbody>
+    </table></div>`;
+  const save = async (tr, body) => {
+    try { await api(B('/vendors'), { json: { key: tr.dataset.key, ...body } }); await Promise.all([t99(el), ready(el)]); } catch (e) { toast(e.message); }
+  };
+  $$('#t99 [data-status]', el).forEach(s => s.onchange = () => save(s.closest('tr'), { status: s.value }));
+  $$('#t99 [data-w9]', el).forEach(c => c.onchange = () => save(c.closest('tr'), { w9: c.checked }));
 }

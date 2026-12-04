@@ -105,9 +105,8 @@ export function reportsRoutes(pool, loadBook) {
   });
 
   // Schedule C lines for a tax year. Meals are shown at 50%.
-  r.get('/api/b/:bookId/reports/tax', loadBook, async (req, res) => {
-    const year = /^\d{4}$/.test(String(req.query.year)) ? req.query.year : String(new Date().getFullYear());
-    const rep = await pnl(req.book.id, `${year}-01-01`, `${year}-12-31`, 'total');
+  async function taxSummary(bookId, year) {
+    const rep = await pnl(bookId, `${year}-01-01`, `${year}-12-31`, 'total');
     const lines = {};
     for (const c of [...rep.income, ...rep.expenses]) {
       const key = c.tax_line || (c.kind === 'income' ? 'Line 6: Other income' : 'Not assigned to a tax line');
@@ -121,8 +120,13 @@ export function reportsRoutes(pool, loadBook) {
     const list = Object.values(lines).sort((a, b) => lineNo(a.line) - lineNo(b.line));
     const grossIncome = list.filter(l => l.kind === 'income').reduce((s, l) => s + l.amount, 0);
     const deductions = list.filter(l => l.kind !== 'income').reduce((s, l) => s + l.deductible, 0);
-    const result = { year, lines: list, grossIncome: Math.round(grossIncome * 100) / 100, deductions: Math.round(deductions * 100) / 100,
+    return { year, lines: list, grossIncome: Math.round(grossIncome * 100) / 100, deductions: Math.round(deductions * 100) / 100,
       netProfit: Math.round((grossIncome - deductions) * 100) / 100, uncategorized: rep.uncategorized };
+  }
+
+  r.get('/api/b/:bookId/reports/tax', loadBook, async (req, res) => {
+    const year = /^\d{4}$/.test(String(req.query.year)) ? req.query.year : String(new Date().getFullYear());
+    const result = await taxSummary(req.book.id, year), list = result.lines;
     if (req.query.format === 'xlsx') {
       return sendXLSX(res, `${req.book.name} tax summary ${year}.xlsx`, [{
         name: `Schedule C ${year}`,
@@ -138,5 +142,6 @@ export function reportsRoutes(pool, loadBook) {
   });
 
   r.pnl = pnl;
+  r.taxSummary = taxSummary;
   return r;
 }
