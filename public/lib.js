@@ -62,3 +62,14 @@ export function busy(btn, fn, label) {
 
 export const catOptions = (cats, selected, blank) =>
   (blank !== undefined ? `<option value="">${esc(blank)}</option>` : '') + cats.map(c => `<option${c.name === selected ? ' selected' : ''}>${esc(c.name)}</option>`).join('');
+
+// Opens the file chooser; resolves with the chosen File (or null).
+export function pickFile(accept = '.csv,.xlsx,.tsv,.txt') {
+  return new Promise(resolve => {
+    const inp = document.createElement('input');
+    inp.type = 'file'; inp.accept = accept;
+    inp.onchange = () => resolve(inp.files[0] || null);
+    inp.click();
+  });
+}
+export const SHEETS = '.csv,.xlsx,.tsv,.txt';

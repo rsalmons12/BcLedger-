@@ -18,7 +18,8 @@
   <div class="topctl">
     <label class="sr" for="period">Period</label>
     <select id="period"></select>
-    <a class="btn ghost" id="export" href="#">Export CSV</a>
+    <a class="btn ghost" id="exportx" href="#">Excel</a>
+    <a class="btn ghost" id="export" href="#">CSV</a>
     <div class="acct">
       <button class="btn ghost" id="acctbtn" aria-haspopup="true" aria-expanded="false"><span id="who">Account</span></button>
       <div class="menu" id="acctmenu" hidden>
@@ -43,9 +44,9 @@
 <div class="view" data-view="overview">
 <section class="drop band w" id="dropband">
   <label class="dropzone" id="dropzone" for="file">
-    <input type="file" id="file" multiple accept=".csv,.tsv,.txt,.ofx,.qfx,.qbo,.pdf,.xlsx,image/*">
-    <span class="dz-big">Drop statements here</span>
-    <span class="dz-small">Statements as CSV, Excel, OFX, QFX, QBO or PDF, plus photos of receipts and checks. Or <u>choose files</u>. Duplicates are skipped.</span>
+    <input type="file" id="file" multiple>
+    <span class="dz-big">Drop statements &amp; reports here</span>
+    <span class="dz-small">Bank and card statements, expense or sales reports, any CSV, Excel, OFX, QFX, QBO or PDF: every line gets sorted into a bucket. Photos and other files go to Receipts &amp; files. Or <u>choose files</u>. Duplicates are skipped.</span>
   </label>
   <div class="dropside" id="dropside"></div>
 </section>

@@ -1,7 +1,11 @@
 // Customers, invoices, payments, and the public invoice page clients open.
 import { Router } from 'express';
 import crypto from 'node:crypto';
+import multer from 'multer';
 import { tx } from '../lib/db.js';
+import { readTable, mapColumns, sendXLSX } from '../lib/table.js';
+import { sendCSV } from './ledger.js';
+import { parseDate, parseAmount } from '../lib/parse.js';
 
 const ISO = /^\d{4}-\d{2}-\d{2}$/;
 const r2 = n => Math.round(n * 100) / 100;
@@ -18,6 +22,8 @@ export function invoiceStatus(inv, total, paid) {
   if (paid > 0) return inv.due_date < today() ? 'overdue' : 'partial';
   return inv.due_date < today() ? 'overdue' : 'sent';
 }
+
+const STATE_LABEL = { draft: 'Draft', sent: 'Sent', partial: 'Partly paid', overdue: 'Overdue', paid: 'Paid', void: 'Void' };
 
 export function invoicesRoutes(pool, loadBook, ledger) {
   const r = Router();
@@ -89,7 +95,8 @@ export function invoicesRoutes(pool, loadBook, ledger) {
     return { ...shape(inv), lines, payments };
   }
 
-  r.get(`${B}/invoices/:id`, async (req, res) => {
+  r.get(`${B}/invoices/:id`, async (req, res, next) => {
+    if (!/^\d+$/.test(req.params.id)) return next();
     const inv = await getInvoice(req.book.id, Number(req.params.id) || 0);
     inv ? res.json({ invoice: inv }) : res.status(404).json({ error: 'Invoice not found.' });
   });
@@ -231,6 +238,138 @@ export function invoicesRoutes(pool, loadBook, ledger) {
       if (candidates[0]) { used.add(candidates[0].id); matches.push({ invoice: { id: inv.id, number: inv.number, customer_name: inv.customer_name, balance: inv.balance }, deposit: candidates[0] }); }
     }
     res.json({ matches });
+  });
+
+  r.get(`${B}/invoices/export.:fmt`, async (req, res, next) => {
+    if (!["csv", "xlsx"].includes(req.params.fmt)) return next();
+    const list = (await all(`${SUMMARY} WHERE i.book_id = $1 ORDER BY i.issue_date, i.id`, [req.book.id])).map(shape);
+    const cols = [['Invoice #', 'number', 11], ['Customer', 'customer_name', 28], ['Issued', 'issue_date', 13], ['Due', 'due_date', 13], ['Status', 'status', 12],
+      ['Total', 'total', 14], ['Paid', 'paid', 14], ['Balance', 'balance', 14]];
+    const rows = list.map(i => ({ ...i, status: STATE_LABEL[i.state] }));
+    if (req.params.fmt === 'csv') return sendCSV(res, `${req.book.name} invoices.csv`, cols.map(c => c[0]), rows.map(r => cols.map(c => (typeof r[c[1]] === 'number' ? r[c[1]].toFixed(2) : r[c[1]] ?? ''))));
+    await sendXLSX(res, `${req.book.name} invoices.xlsx`, [{ name: 'Invoices', rows,
+      columns: cols.map(([header, key, width]) => ({ header, key, width, money: ['total', 'paid', 'balance'].includes(key), date: key.endsWith('_date') })) }]);
+  });
+
+  // Spreadsheet uploads: a customer list, or past invoices --------------------
+  const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 15 * 1024 * 1024, files: 1 } });
+  const bad = msg => Object.assign(new Error(msg), { status: 400, expose: true });
+  async function sheet(req, spec, required, hint) {
+    if (!req.file) throw bad('Choose a file.');
+    const table = await readTable(req.file.buffer, Buffer.from(req.file.originalname, 'latin1').toString('utf8'));
+    const found = mapColumns(table, spec, required);
+    if (!found) throw bad(hint);
+    const { cols, start, header } = found;
+    const cell = (r, k) => (cols[k] >= 0 ? String(r[cols[k]] ?? '').trim() : '');
+    const rows = table.slice(start).filter(r => r.some(x => String(x).trim()));
+    return { rows, cell, columns: Object.fromEntries(Object.entries(cols).filter(([, i]) => i >= 0).map(([k, i]) => [k, header[i]])) };
+  }
+  const dry = req => req.body?.dryRun === '1' || req.body?.dryRun === 'true';
+
+  r.post(`${B}/customers/import`, upload.single('file'), async (req, res) => {
+    const { rows, cell, columns } = await sheet(req, {
+      name: [/^(customer|client|company|business)( name)?$/, /^(display |full )?name$/, /customer|client|company/],
+      email: [/e-?mail/], phone: [/phone|mobile|cell|tel/],
+      address: [/^(billing |street )?address( 1| line 1)?$/, /street|address/], address2: [/address ?(2|line 2)/],
+      city: [/^city$/, /city/], state: [/^(state|province|region)$/], zip: [/zip|postal/],
+    }, ['name'], 'Couldn’t find a Name or Customer column. The first row should name the columns, like: Name, Email, Phone, Address.');
+    const list = [];
+    const seen = new Set();
+    for (const r of rows) {
+      const name = cell(r, 'name').slice(0, 120);
+      if (!name || seen.has(name.toLowerCase())) continue;
+      seen.add(name.toLowerCase());
+      const cityLine = [cell(r, 'city'), [cell(r, 'state'), cell(r, 'zip')].filter(Boolean).join(' ')].filter(Boolean).join(', ');
+      list.push({ name, email: cell(r, 'email').slice(0, 200), phone: cell(r, 'phone').slice(0, 40),
+        address: [cell(r, 'address'), cell(r, 'address2'), cityLine].filter(Boolean).join('\n').slice(0, 600) });
+    }
+    const { rows: existing } = await pool.query('SELECT id, lower(name) n FROM customers WHERE book_id = $1', [req.book.id]);
+    const have = new Map(existing.map(c => [c.n, c.id]));
+    for (const c of list) c.exists = have.has(c.name.toLowerCase());
+    if (dry(req)) return res.json({ columns, customers: list.slice(0, 300), total: list.length, new: list.filter(c => !c.exists).length });
+    let added = 0, updated = 0;
+    await tx(pool, async c => {
+      for (const x of list) {
+        if (have.has(x.name.toLowerCase())) {
+          // Fill in what's new without wiping what's already there.
+          await c.query(`UPDATE customers SET email = CASE WHEN $3 = '' THEN email ELSE $3 END, phone = CASE WHEN $4 = '' THEN phone ELSE $4 END,
+            address = CASE WHEN $5 = '' THEN address ELSE $5 END WHERE id = $1 AND book_id = $2`, [have.get(x.name.toLowerCase()), req.book.id, x.email, x.phone, x.address]);
+          updated++;
+        } else {
+          await c.query('INSERT INTO customers (book_id, name, email, phone, address) VALUES ($1,$2,$3,$4,$5)', [req.book.id, x.name, x.email, x.phone, x.address]);
+          added++;
+        }
+      }
+    });
+    res.json({ added, updated });
+  });
+
+  // Past invoices: one row per invoice, or one row per line item with the
+  // invoice number repeated. Paid / balance / status columns record payments.
+  r.post(`${B}/invoices/import`, upload.single('file'), async (req, res) => {
+    const bookId = req.book.id;
+    const { rows, cell, columns } = await sheet(req, {
+      number: [/^(invoice|inv)\.?\s*(#|no\.?|num(ber)?)$/, /^(#|no\.?|num(ber)?)$/, /^invoice$/, /invoice\s*(#|no|num)/],
+      customer: [/^(customer|client|bill to|company)( name)?$/, /customer|client|bill to/, /^name$/],
+      due: [/^due( date)?$/, /due date/],
+      date: [/^(invoice |issue |issued |txn |transaction )?date$/, /date/],
+      balance: [/^(open )?balance( due)?$/, /amount due|balance/],
+      paid: [/^(amount )?paid$/, /paid|payments?( received)?$/],
+      quantity: [/^(qty|quantity|hours|units)$/],
+      rate: [/^(rate|price|unit price|unit cost)$/],
+      amount: [/^amount$/, /^(invoice )?total$/, /amount|total/],
+      description: [/^(description|item|product|service|line item|memo)$/, /description|item|product|service/],
+      status: [/status/],
+      email: [/e-?mail/],
+    }, c => c.customer >= 0 && (c.amount >= 0 || (c.quantity >= 0 && c.rate >= 0)), 'Couldn’t find Customer and Amount (or Total, or Qty and Rate) columns. The first row should name the columns, like: Invoice #, Customer, Date, Due date, Amount, Paid.');
+    const groups = new Map();
+    let n = 0;
+    for (const r of rows) {
+      const customer = cell(r, 'customer');
+      const qty = parseAmount(cell(r, 'quantity')), rate = parseAmount(cell(r, 'rate'));
+      const amount = parseAmount(cell(r, 'amount')) ?? (qty !== null && rate !== null ? r2(qty * rate) : null);
+      if (!customer || amount === null || /^total/i.test(customer)) continue;
+      const number = cell(r, 'number').replace(/^#/, '').slice(0, 30);
+      const key = number || `row${n++}`;
+      let g = groups.get(key);
+      if (!g) {
+        const issue = parseDate(cell(r, 'date')) || today();
+        g = { number, customer: customer.slice(0, 120), email: cell(r, 'email'), issue_date: issue, due_date: parseDate(cell(r, 'due')) || addDays(issue, 30),
+          status: /void/i.test(cell(r, 'status')) ? 'void' : /draft/i.test(cell(r, 'status')) ? 'draft' : 'sent', lines: [], paid: null, balance: null, paidInFull: /^(paid|closed)/i.test(cell(r, 'status')) };
+        groups.set(key, g);
+      }
+      g.lines.push(qty && rate !== null ? { description: cell(r, 'description').slice(0, 500), quantity: qty, unit_price: rate }
+        : { description: cell(r, 'description').slice(0, 500) || 'Services', quantity: 1, unit_price: r2(amount) });
+      const paid = parseAmount(cell(r, 'paid')), bal = parseAmount(cell(r, 'balance'));
+      if (paid !== null) g.paid = r2((g.paid || 0) + paid);
+      if (bal !== null) g.balance = r2((g.balance || 0) + bal);
+    }
+    const { rows: have } = await pool.query('SELECT number FROM invoices WHERE book_id = $1', [bookId]);
+    const taken = new Set(have.map(x => x.number));
+    const list = [...groups.values()].map(g => {
+      const total = r2(g.lines.reduce((s, l) => s + l.quantity * l.unit_price, 0));
+      const paid = Math.min(total, Math.max(0, g.paid ?? (g.balance !== null ? total - g.balance : g.paidInFull ? total : 0)));
+      return { ...g, total, paidAmount: r2(paid), exists: !!g.number && taken.has(g.number) };
+    });
+    if (dry(req)) return res.json({ columns, invoices: list.slice(0, 300), total: list.length, new: list.filter(i => !i.exists).length });
+    let added = 0, skipped = 0;
+    await tx(pool, async c => {
+      for (const g of list) {
+        if (g.exists) { skipped++; continue; }
+        const customerId = await customerFor(c, bookId, { customer_name: g.customer, customer_email: g.email });
+        let number = g.number;
+        if (!number) ({ rows: [{ n: number }] } = await c.query('UPDATE books SET next_invoice_no = next_invoice_no + 1 WHERE id = $1 RETURNING (next_invoice_no - 1)::text AS n', [bookId]));
+        const { rows: [inv] } = await c.query(`INSERT INTO invoices (book_id, customer_id, number, issue_date, due_date, status, notes, share_token, created_by)
+          VALUES ($1,$2,$3,$4,$5,$6,'',$7,$8) RETURNING id`, [bookId, customerId, String(number), g.issue_date, g.due_date, g.status, crypto.randomBytes(18).toString('base64url'), req.user.id]);
+        await saveLines(c, inv.id, cleanLines(g.lines));
+        if (g.paidAmount > 0) await c.query("INSERT INTO invoice_payments (invoice_id, date, amount, method) VALUES ($1, $2, $3, 'Imported')", [inv.id, g.issue_date, g.paidAmount]);
+        taken.add(String(number));
+        added++;
+      }
+      // Keep new invoice numbers after the highest one imported.
+      await c.query(`UPDATE books SET next_invoice_no = GREATEST(next_invoice_no, COALESCE((SELECT MAX(number::bigint) + 1 FROM invoices WHERE book_id = $1 AND number ~ '^\\d{1,15}$'), 0)) WHERE id = $1`, [bookId]);
+    });
+    res.json({ added, skipped });
   });
 
   // Public page for the client: anyone with the link can view, nothing else.

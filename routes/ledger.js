@@ -5,9 +5,10 @@ import crypto from 'node:crypto';
 import path from 'node:path';
 import { tx } from '../lib/db.js';
 import { need } from '../lib/access.js';
-import { categorizeFor, merchantKey, normalize } from '../lib/categorize.js';
-import { parseCSV, parseOFX, parsePDFLines, parseXLSX, pdfToLines, guessFlip } from '../lib/parse.js';
+import { categorizeFor, merchantKey, normalize, resolveCategory } from '../lib/categorize.js';
+import { parseCSVText, parseRows, parseOFX, parsePDFLines, xlsxToRows, pdfToLines, guessFlip } from '../lib/parse.js';
 import { aiEnabled, extractFromPDF, categorizeWithClaude } from '../lib/ai.js';
+import { sendXLSX } from '../lib/table.js';
 
 const SOURCES = ['auto', 'rule', 'claude', 'manual'];
 
@@ -75,31 +76,47 @@ export function ledgerRoutes(pool, loadBook) {
   });
 
   // Step 1: read statement files and show what was found.
+  // Step 1: read statements or any report and show what was found. A person can
+  // correct which column is which (mapping) and send the same file again.
   r.post(`${B}/preview`, upload.array('files'), async (req, res) => {
+    let mapping = null;
+    try { mapping = req.body?.mapping ? JSON.parse(req.body.mapping) : null; } catch { mapping = null; }
+    const names = await categoryNames(req.book.id);
     const results = [];
     for (const f of req.files || []) {
       const name = Buffer.from(f.originalname, 'latin1').toString('utf8');
       const ext = path.extname(name).toLowerCase();
       const account = path.basename(name, ext).replace(/[_-]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 60);
       try {
-        let parsed, method;
+        let parsed, method, table = null;
         if (ext === '.pdf' || f.mimetype === 'application/pdf') {
           if (aiEnabled()) {
             try { parsed = { rows: await extractFromPDF(f.buffer, name), hasDebitCredit: true }; method = 'Read by Claude'; }
             catch (e) { console.warn('Claude PDF read failed, falling back to text:', e.message); }
           }
           if (!parsed || !parsed.rows.length) { parsed = parsePDFLines(await pdfToLines(f.buffer)); method = 'Read from PDF text'; }
-        } else if (ext === '.xlsx' || f.buffer.subarray(0, 2).toString() === 'PK') {
-          parsed = await parseXLSX(f.buffer); method = 'Excel';
         } else if (ext === '.xls') {
           throw new Error('Old .xls files can’t be read. Open it in Excel and save as .xlsx or .csv.');
+        } else if (ext === '.xlsx' || f.buffer.subarray(0, 2).toString() === 'PK') {
+          table = await xlsxToRows(f.buffer); method = 'Excel';
         } else {
-          const text = f.buffer.toString('utf8');
+          const text = f.buffer.toString('utf8').replace(/^﻿/, '');
           if (/<STMTTRN>|<OFX>/i.test(text)) { parsed = parseOFX(text); method = 'OFX/QFX'; }
-          else { parsed = parseCSV(text); method = 'CSV'; }
+          else { table = parseCSVText(text); method = 'CSV'; }
+        }
+        let columns = null, sample = null, map = null, start = 0;
+        if (table) {
+          parsed = parseRows(table, mapping || undefined);
+          ({ map, start } = parsed);
+          const width = Math.max(0, ...table.slice(0, 40).map(x => x.length));
+          const header = start > 0 ? table[start - 1] : [];
+          columns = Array.from({ length: width }, (_, i) => String(header[i] || '').trim() || `Column ${String.fromCharCode(65 + (i % 26))}`);
+          sample = table.slice(start, start + 6).map(x => Array.from({ length: width }, (_, i) => String(x[i] ?? '').slice(0, 60)));
+          for (const x of parsed.rows) if (x.category) x.matched = resolveCategory(x.category, names) || null;
         }
         const rows = parsed.rows.filter(x => x.date && Number.isFinite(x.amount) && x.amount !== 0);
-        results.push({ name, account, method, rows, flip: guessFlip(rows, parsed.hasDebitCredit), error: rows.length ? null : 'No transactions found in this file.' });
+        results.push({ name, account, method, rows, flip: guessFlip(rows, parsed.hasDebitCredit), columns, sample, map, start, rowCount: table ? table.length : null,
+          error: rows.length ? null : table ? 'Ledger couldn’t tell which columns are the date and amount. Pick them below.' : 'No transactions found in this file.' });
       } catch (e) {
         console.error(e);
         results.push({ name, account, rows: [], flip: false, error: e.message?.includes('.xls') ? e.message : 'Could not read this file.' });
@@ -132,7 +149,8 @@ export function ledgerRoutes(pool, loadBook) {
       const base = `${account.toLowerCase()}|${date}|${amount.toFixed(2)}|${normalize(description)}`;
       const n = (seen.get(base) || 0) + 1; // two identical coffees on one day are both real
       seen.set(base, n);
-      const f = x.category && names.includes(x.category) ? { category: x.category, source: 'manual' } : fileIt(description, amount, rules, names);
+      const given = x.category && resolveCategory(x.category, names);
+      const f = given ? { category: given, source: 'manual' } : fileIt(description, amount, rules, names);
       cols.id.push(crypto.createHash('sha1').update(`${base}#${n}`).digest('hex').slice(0, 20));
       cols.date.push(date); cols.description.push(description); cols.amount.push(amount);
       cols.category.push(f.category); cols.source.push(f.source);
@@ -318,8 +336,19 @@ export function ledgerRoutes(pool, loadBook) {
     res.json({ sorted: Math.max(0, todo.length - n), rules: ins.rowCount });
   });
 
+  r.get(`${B}/export.xlsx`, async (req, res) => {
+    const rows = await all(`SELECT date::text, description, amount, category, account, note, check_no, payee FROM transactions
+      WHERE book_id = $1 AND NOT voided ORDER BY date DESC, created_at DESC`, [req.book.id]);
+    await sendXLSX(res, `${req.book.name} transactions.xlsx`, [{
+      name: 'Transactions',
+      columns: [{ header: 'Date', key: 'date', date: true, width: 13 }, { header: 'Description', key: 'description', width: 45 }, { header: 'Amount', key: 'amount', money: true },
+        { header: 'Category', key: 'category', width: 24 }, { header: 'Account', key: 'account', width: 20 }, { header: 'Check #', key: 'check_no', width: 10 }, { header: 'Note', key: 'note', width: 30 }],
+      rows,
+    }]);
+  });
+
   r.get(`${B}/export.csv`, async (req, res) => {
-    const rows = await all('SELECT date, description, amount, category, account, note FROM transactions WHERE book_id = $1 ORDER BY date DESC, created_at DESC', [req.book.id]);
+    const rows = await all('SELECT date, description, amount, category, account, note FROM transactions WHERE book_id = $1 AND NOT voided ORDER BY date DESC, created_at DESC', [req.book.id]);
     sendCSV(res, `${req.book.name}-transactions.csv`, ['Date', 'Description', 'Amount', 'Category', 'Account', 'Note'],
       rows.map(t => [t.date, t.description, t.amount.toFixed(2), t.category, t.account, t.note]));
   });

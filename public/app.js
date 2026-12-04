@@ -40,6 +40,8 @@ function render() {
   $('#empty').hidden = has;
   $('#export').hidden = !has;
   $('#export').href = B('/export.csv');
+  $('#exportx').href = B('/export.xlsx');
+  $('#exportx').hidden = !has;
   $('#period').hidden = !has;
   renderPeriod(); renderDropSide();
   if (!has) return;
@@ -327,56 +329,96 @@ $('#catform').onsubmit = async e => {
 
 // ---------- Import ----------
 let pending = [];
+const STATEMENT = /\.(csv|tsv|txt|ofx|qfx|qbo|pdf|xlsx|xls)$/i;
 async function readFiles(all) {
   if (!can('write')) return toast('You have view-only access to this business.');
-  const images = [...all].filter(f => /^image\//.test(f.type) || /\.(jpe?g|png|gif|webp|heic)$/i.test(f.name));
-  const files = [...all].filter(f => !images.includes(f));
-  if (images.length) documents.upload(images, {}).then(() => load());
+  // Photos, Word files and anything else that isn't a statement or report go to Receipts & files.
+  const other = [...all].filter(f => !STATEMENT.test(f.name));
+  const files = [...all].filter(f => STATEMENT.test(f.name));
+  if (other.length) documents.upload(other, {}).then(() => load()).catch(e => toast(e.message));
   if (!files.length) return;
   const fd = new FormData();
-  [...files].forEach(f => fd.append('files', f));
-  const hasPdf = [...files].some(f => /\.pdf$/i.test(f.name));
+  files.forEach(f => fd.append('files', f));
+  const hasPdf = files.some(f => /\.pdf$/i.test(f.name));
   S.busy = `Reading ${files.length} file${files.length === 1 ? '' : 's'}${hasPdf && S.data.ai ? ' (Claude is reading the PDFs, this can take a minute)' : ''}…`;
   renderDropSide();
   try {
     const r = await api(B('/preview'), { method: 'POST', body: fd });
-    pending = r.files;
+    pending = r.files.map((f, i) => ({ ...f, file: files[i] }));
     showImport();
   } catch (e) { toast(e.message); }
   finally { S.busy = ''; renderDropSide(); $('#file').value = ''; }
 }
 
-function showImport() {
+// Which column is which, for spreadsheets and reports. Each choice re-reads the file.
+const FIELDS = [
+  ['date', 'Date'], ['desc', 'Description / payee'], ['memo', 'Extra detail (optional)'],
+  ['amount', 'Amount'], ['debit', 'Or: money out'], ['credit', 'Or: money in'], ['category', 'Category (optional)'],
+];
+function mappingHTML(f) {
+  const opt = (sel, none) => `<option value="-1">${none}</option>` + f.columns.map((c, j) => `<option value="${j}"${sel === j ? ' selected' : ''}>${esc(c)}</option>`).join('');
+  const m = f.map || {};
+  const amountCol = [m.amount, m.debit, m.credit].find(x => x >= 0);
+  return `<details class="mapping"${f.error || !f.rows.length || f.open ? ' open' : ''}><summary>${f.map ? `Columns: date from “${esc(f.columns[m.date] || '?')}”, amount from “${esc(f.columns[amountCol] || '?')}”${m.category >= 0 ? `, categories from “${esc(f.columns[m.category])}”` : ''}.` : 'Columns not recognized.'} Change</summary>
+    <div class="mapgrid">${FIELDS.map(([k, label]) => `<label class="field">${label}<select data-k="${k}">${opt(m[k] ?? -1, k === 'date' || k === 'desc' ? 'Choose…' : 'None')}</select></label>`).join('')}
+      <label class="field">Data starts on row<input type="number" min="1" data-k="start" value="${(f.start || 0) + 1}"></label></div>
+    <div class="scroll"><table class="rawtable"><thead><tr>${f.columns.map(c => `<th>${esc(c)}</th>`).join('')}</tr></thead>
+      <tbody>${f.sample.map(r => `<tr>${r.map(c => `<td>${esc(c)}</td>`).join('')}</tr>`).join('')}</tbody></table></div>
+  </details>`;
+}
+
+async function remap(i, el) {
+  const f = pending[i];
+  const map = { start: Math.max(0, (Number($('[data-k=start]', el).value) || 1) - 1) };
+  $$('select[data-k]', el).forEach(s => { map[s.dataset.k] = Number(s.value); });
+  const fd = new FormData();
+  fd.append('files', f.file);
+  fd.append('mapping', JSON.stringify(map));
+  try {
+    const r = await api(B('/preview'), { method: 'POST', body: fd });
+    pending[i] = { ...r.files[0], file: f.file, account: f.account, open: true };
+    showImport(true);
+  } catch (e) { toast(e.message); }
+}
+
+function showImport(redraw) {
   const draw = () => {
     $('#dlgfiles').innerHTML = pending.map((f, i) => {
       const rows = f.rows.map(r => ({ ...r, amount: f.flip ? -r.amount : r.amount }));
       const dates = rows.map(r => r.date).sort();
       const out = rows.filter(r => r.amount < 0).reduce((a, r) => a - r.amount, 0);
+      const withCat = rows.filter(r => r.category);
+      const matched = withCat.filter(r => r.matched);
+      const unknown = [...new Set(withCat.filter(r => !r.matched).map(r => r.category))];
+      const body = f.error ? `<div class="err">${esc(f.error)}</div>` : `
+        <div class="acct"><label for="acct${i}">Account</label><input id="acct${i}" class="acctin" value="${esc(f.account)}"></div>
+        <label><input type="checkbox" class="flip" ${f.flip ? 'checked' : ''}> Flip signs (expenses are shown as positive numbers, as on most reports and card statements)</label>
+        ${withCat.length ? `<div class="hint">${matched.length} of ${withCat.length} rows use the file's own category.${unknown.length ? ` Not one of your categories, so Ledger sorts these itself: ${unknown.slice(0, 6).map(esc).join(', ')}${unknown.length > 6 ? '…' : ''}.` : ''}</div>` : ''}
+        <table>${rows.slice(0, 5).map(r => `<tr><td>${esc(r.date)}</td><td>${esc(r.description)}${r.matched ? ` <small class="hint">→ ${esc(r.matched)}</small>` : ''}</td><td>${fmt(r.amount)}</td></tr>`).join('')}</table>
+        <div class="hint">${fmt0(out)} going out across this file.</div>`;
       return `<div class="ifile" data-i="${i}">
         <div class="h">${esc(f.name)} <span>${f.method ? esc(f.method) + ' · ' : ''}${rows.length} transactions${dates.length ? ` · ${dates[0]} to ${dates[dates.length - 1]}` : ''}</span></div>
-        ${f.error ? `<div class="err">${esc(f.error)}</div>` : `
-        <div class="acct"><label for="acct${i}">Account</label><input id="acct${i}" class="acctin" value="${esc(f.account)}"></div>
-        <label><input type="checkbox" class="flip" ${f.flip ? 'checked' : ''}> Flip signs (purchases are shown as positive numbers)</label>
-        <table>${rows.slice(0, 5).map(r => `<tr><td>${esc(r.date)}</td><td>${esc(r.description)}</td><td>${fmt(r.amount)}</td></tr>`).join('')}</table>
-        <div class="hint">${fmt0(out)} going out across this file.</div>`}
+        ${body}
+        ${f.columns ? mappingHTML(f) : ''}
       </div>`;
     }).join('');
     const n = pending.filter(f => !f.error).reduce((a, f) => a + f.rows.length, 0);
     $('#dlgok').textContent = `Import ${n.toLocaleString()} transactions`;
     $('#dlgok').disabled = !n;
-    $('#dlgfiles').querySelectorAll('.ifile').forEach(el => {
-      const f = pending[+el.dataset.i];
+    $$('#dlgfiles .ifile').forEach(el => {
+      const i = +el.dataset.i, f = pending[i];
       el.querySelector('.flip')?.addEventListener('change', e => { f.flip = e.target.checked; draw(); });
       el.querySelector('.acctin')?.addEventListener('input', e => { f.account = e.target.value; });
+      $$('.mapping [data-k]', el).forEach(c => c.addEventListener('change', () => remap(i, el)));
     });
   };
   draw();
-  $('#importdlg').showModal();
+  if (!redraw) $('#importdlg').showModal();
 }
 
 $('#importdlg').addEventListener('close', async () => {
   if ($('#importdlg').returnValue !== 'ok') return;
-  const files = pending.filter(f => !f.error && f.rows.length);
+  const files = pending.filter(f => !f.error && f.rows.length).map(({ file, columns, sample, map, start, open, ...f }) => f);
   pending = [];
   try {
     const r = await api(B('/import'), { json: { files } });

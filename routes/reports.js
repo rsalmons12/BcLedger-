@@ -1,6 +1,7 @@
 // Profit & Loss and the Schedule C tax summary.
 import { Router } from 'express';
 import { sendCSV } from './ledger.js';
+import { sendXLSX } from '../lib/table.js';
 
 const ISO = /^\d{4}-\d{2}-\d{2}$/;
 
@@ -82,8 +83,20 @@ export function reportsRoutes(pool, loadBook) {
   r.get('/api/b/:bookId/reports/pnl', loadBook, async (req, res) => {
     const { from, to, by } = range(req.query);
     const rep = await pnl(req.book.id, from, to, by);
-    if (req.query.format !== 'csv') return res.json(rep);
     const cols = by === 'total' ? ['total'] : [...rep.periods, 'total'];
+    if (req.query.format === 'xlsx') {
+      const name = k => (k === 'total' ? 'Total' : k);
+      const line = (label, values, bold) => ({ label, _bold: bold, ...Object.fromEntries(cols.map(k => [k, values[k] ?? 0])) });
+      const blank = { label: '' };
+      return sendXLSX(res, `${req.book.name} P&L ${from} to ${to}.xlsx`, [{
+        name: 'Profit & loss',
+        columns: [{ header: `${req.book.name}: ${from} to ${to}`, key: 'label', width: 30 }, ...cols.map(k => ({ header: name(k), key: k, money: true }))],
+        rows: [{ label: 'Income', _bold: true }, ...rep.income.map(c => line(c.name, { ...c.values, total: c.total })), line('Total income', rep.totals.income, true), blank,
+          { label: 'Expenses', _bold: true }, ...rep.expenses.map(c => line(c.name, { ...c.values, total: c.total })), line('Total expenses', rep.totals.expenses, true), blank,
+          line('Net profit', rep.totals.net, true)],
+      }]);
+    }
+    if (req.query.format !== 'csv') return res.json(rep);
     const line = (label, values) => [label, ...cols.map(k => (values[k] ?? 0).toFixed(2))];
     const out = [['Income'], ...rep.income.map(c => line(c.name, { ...c.values, total: c.total })), line('Total income', rep.totals.income), [],
       ['Expenses'], ...rep.expenses.map(c => line(c.name, { ...c.values, total: c.total })), line('Total expenses', rep.totals.expenses), [],
@@ -110,6 +123,14 @@ export function reportsRoutes(pool, loadBook) {
     const deductions = list.filter(l => l.kind !== 'income').reduce((s, l) => s + l.deductible, 0);
     const result = { year, lines: list, grossIncome: Math.round(grossIncome * 100) / 100, deductions: Math.round(deductions * 100) / 100,
       netProfit: Math.round((grossIncome - deductions) * 100) / 100, uncategorized: rep.uncategorized };
+    if (req.query.format === 'xlsx') {
+      return sendXLSX(res, `${req.book.name} tax summary ${year}.xlsx`, [{
+        name: `Schedule C ${year}`,
+        columns: [{ header: 'Schedule C line', key: 'line', width: 40 }, { header: 'Categories', key: 'cats', width: 40 }, { header: 'Amount', key: 'amount', money: true }, { header: 'Deductible', key: 'deductible', money: true }],
+        rows: [...list.map(l => ({ line: l.line, cats: l.categories.join(', '), amount: l.amount, deductible: l.kind === 'income' ? null : l.deductible })), {},
+          { line: 'Gross income', amount: result.grossIncome, _bold: true }, { line: 'Deductions', deductible: result.deductions, _bold: true }, { line: 'Net profit', amount: result.netProfit, _bold: true }],
+      }]);
+    }
     if (req.query.format !== 'csv') return res.json(result);
     sendCSV(res, `${req.book.name} tax summary ${year}.csv`, ['Schedule C line', 'Categories', 'Amount', 'Deductible'],
       [...list.map(l => [l.line, l.categories.join('; '), l.amount.toFixed(2), l.deductible.toFixed(2)]), [],

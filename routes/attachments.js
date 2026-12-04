@@ -4,6 +4,7 @@ import { Router } from 'express';
 import multer from 'multer';
 import crypto from 'node:crypto';
 import { aiEnabled, canRead, readDocument } from '../lib/ai.js';
+import { readTable } from '../lib/table.js';
 
 const MAX = 15 * 1024 * 1024;
 const INLINE = ['image/jpeg', 'image/png', 'image/gif', 'image/webp', 'application/pdf'];
@@ -12,7 +13,16 @@ const ISO = /^\d{4}-\d{2}-\d{2}$/;
 const addDays = (iso, n) => { const d = new Date(iso + 'T12:00:00Z'); d.setUTCDate(d.getUTCDate() + n); return d.toISOString().slice(0, 10); };
 
 // Work out the real type from the first bytes; never trust the browser's label.
-export function sniff(buf, fallback) {
+// Office and text files are labelled from their name; they're always served as downloads.
+const BY_EXT = {
+  '.xlsx': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', '.docx': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  '.pptx': 'application/vnd.openxmlformats-officedocument.presentationml.presentation', '.xls': 'application/vnd.ms-excel', '.doc': 'application/msword',
+  '.csv': 'text/csv', '.tsv': 'text/tab-separated-values', '.txt': 'text/plain', '.zip': 'application/zip',
+};
+export const isSpreadsheet = (mime, name = '') => /spreadsheetml|text\/csv|tab-separated/.test(mime) || /\.(csv|tsv|xlsx)$/i.test(name);
+
+export function sniff(buf, fallback, filename = '') {
+  const ext = (String(filename).match(/\.[a-z0-9]+$/i) || [''])[0].toLowerCase();
   const h = buf.subarray(0, 12);
   if (h[0] === 0xff && h[1] === 0xd8) return 'image/jpeg';
   if (h.subarray(0, 4).toString('hex') === '89504e47') return 'image/png';
@@ -20,6 +30,7 @@ export function sniff(buf, fallback) {
   if (h.subarray(0, 4).toString() === 'RIFF' && h.subarray(8, 12).toString() === 'WEBP') return 'image/webp';
   if (h.subarray(0, 4).toString() === '%PDF') return 'application/pdf';
   if (/^image\/hei[cf]$/.test(fallback)) return fallback;
+  if (BY_EXT[ext]) return BY_EXT[ext];
   return 'application/octet-stream';
 }
 
@@ -81,7 +92,7 @@ export function attachmentsRoutes(pool) {
     const out = [];
     for (const f of req.files || []) {
       const filename = Buffer.from(f.originalname, 'latin1').toString('utf8').slice(0, 200) || 'file';
-      const mime = sniff(f.buffer, f.mimetype);
+      const mime = sniff(f.buffer, f.mimetype, filename);
       let extracted = null, readError = null;
       if (aiEnabled() && canRead(mime)) {
         try { extracted = await readDocument(f.buffer, mime, categories); }
@@ -102,6 +113,17 @@ export function attachmentsRoutes(pool) {
     const { rows: [a] } = await pool.query('SELECT kind, extracted FROM attachments WHERE id = $1 AND book_id = $2', [Number(req.params.id) || 0, req.book.id]);
     if (!a) return res.status(404).json({ error: 'File not found.' });
     res.json({ matches: await suggest(req.book.id, a.extracted ? { ...a.extracted, kind: a.kind } : null) });
+  });
+
+  // Look inside a spreadsheet without downloading it.
+  r.get(`${B}/attachments/:id/table`, async (req, res) => {
+    const { rows: [a] } = await pool.query('SELECT filename, mime, data FROM attachments WHERE id = $1 AND book_id = $2', [Number(req.params.id) || 0, req.book.id]);
+    if (!a) return res.status(404).json({ error: 'File not found.' });
+    if (!isSpreadsheet(a.mime, a.filename)) return res.status(400).json({ error: 'Only spreadsheets can be previewed.' });
+    const table = await readTable(a.data, a.filename).catch(() => null);
+    if (!table) return res.status(400).json({ error: 'This spreadsheet could not be read.' });
+    const width = Math.min(30, Math.max(0, ...table.slice(0, 200).map(r => r.length)));
+    res.json({ rows: table.slice(0, 200).map(r => Array.from({ length: width }, (_, i) => String(r[i] ?? '').slice(0, 80))), total: table.length });
   });
 
   r.get(`${B}/attachments/:id/file`, async (req, res) => {

@@ -39,16 +39,29 @@ export async function showForTransaction(t, done) {
   wireCards(el, async () => { closeDialog(); await done(); });
 }
 
+const isSheet = a => /spreadsheetml|text\/csv|tab-separated/.test(a.mime) || /\.(csv|tsv|xlsx)$/i.test(a.filename);
+const fileLabel = a => (a.mime === 'application/pdf' ? 'PDF' : (String(a.filename).match(/\.([a-z0-9]{1,5})$/i)?.[1] || 'file').toUpperCase());
+
+async function preview(id) {
+  const t = await api(B(`/attachments/${id}/table`));
+  dialog(`<h2>Inside this spreadsheet</h2>
+    <div class="importlist"><table><tbody>${t.rows.map((r, i) => `<tr>${r.map(c => (i ? `<td>${esc(c)}</td>` : `<th>${esc(c)}</th>`)).join('')}</tr>`).join('')}</tbody></table></div>
+    ${t.total > t.rows.length ? `<p class="hint">Showing the first ${t.rows.length} of ${t.total} rows.</p>` : ''}
+    <p class="hint">A bank statement or sales report? Drop it on the Overview tab to sort its lines into categories.</p>
+    <div class="dlgfoot"><a class="btn ghost" href="${B(`/attachments/${id}/file`)}">Download</a><button class="btn" data-close>Close</button></div>`, { wide: true });
+}
+
 function card(a) {
   const ex = a.extracted || {};
   const facts = [ex.vendor, ex.date && niceDate(ex.date), ex.total ? fmt(ex.total) : '', ex.check_number && `Check #${esc(ex.check_number)}`].filter(Boolean);
   return `<div class="doc" data-id="${a.id}">
-    <a class="thumb" href="${fileUrl(a)}" target="_blank" rel="noopener">${isImg(a.mime) ? `<img src="${fileUrl(a)}" alt="" loading="lazy">` : `<span>${a.mime === 'application/pdf' ? 'PDF' : 'FILE'}</span>`}</a>
+    <a class="thumb" href="${fileUrl(a)}" target="_blank" rel="noopener">${isImg(a.mime) ? `<img src="${fileUrl(a)}" alt="" loading="lazy">` : `<span>${fileLabel(a)}</span>`}</a>
     <div class="docinfo">
       <div><span class="state ${a.kind}">${KIND[a.kind]}</span> <b>${esc(facts.length ? facts.join(' · ') : a.filename)}</b></div>
       ${ex.memo ? `<div class="sub">${esc(ex.memo)}</div>` : ''}
       <div class="sub">${esc(a.filename)} · ${niceDate(String(a.created_at).slice(0, 10))}${a.uploaded_by ? ' · ' + esc(a.uploaded_by) : ''}</div>
       ${a.transaction_id ? `<div class="linked">Linked to ${a.tx_date ? `${niceDate(a.tx_date)} · ${esc(a.tx_description)} · ${fmt(a.tx_amount)}` : 'a transaction that was removed'}</div>` : '<div class="unlinked">Not linked to a transaction</div>'}
+      ${isSheet(a) ? '<div class="docact"><button class="notebtn" data-act="preview">Look inside</button></div>' : ''}
       ${can('write') ? `<div class="docact">
         ${a.transaction_id ? '<button class="notebtn" data-act="unlink">Unlink</button>' : '<button class="notebtn" data-act="match">Find the transaction</button><button class="notebtn" data-act="make">It was cash: add as expense</button>'}
         <button class="notebtn" data-act="kind">Change type</button>
@@ -66,6 +79,7 @@ function wireCards(scope, after) {
         const el = dialog(`<h2>What is this?</h2><div class="dlgfoot">${Object.entries(KIND).map(([k, v]) => `<button class="btn ghost" data-k="${k}">${v}</button>`).join('')}<button class="btn ghost" data-close>Cancel</button></div>`);
         $$('[data-k]', el).forEach(k => k.onclick = async () => { await api(B(`/attachments/${id}`), { method: 'PATCH', json: { kind: k.dataset.k } }); closeDialog(); await after(); });
       }
+      if (b.dataset.act === 'preview') await preview(id);
       if (b.dataset.act === 'match') await matchDialog(id, after);
       if (b.dataset.act === 'make') await makeDialog(id, after);
     } catch (e) { toast(e.message); }
@@ -122,9 +136,9 @@ export async function show(el, o) {
   el.innerHTML = `
     <div class="viewhead"><h1>Receipts &amp; files</h1><a class="btn ghost" href="#checks">Check register</a></div>
     ${can('write') ? `<label class="dropzone small" id="docdrop">
-      <input type="file" id="docfile" multiple accept="image/*,application/pdf,.heic,.doc,.docx,.xlsx,.csv,.txt">
-      <span class="dz-big">Drop receipts, checks, bills, contracts</span>
-      <span class="dz-small">Photos from your phone or PDFs. ${ai ? 'Claude reads the vendor, date and total (or the check number, payee and amount) and finds the matching bank transaction.' : 'Link each one to its transaction. (Connect Claude to have them read automatically.)'}</span>
+      <input type="file" id="docfile" multiple>
+      <span class="dz-big">Drop receipts, checks, bills, contracts, any file</span>
+      <span class="dz-small">Photos, PDFs, Excel, CSV, Word, anything. ${ai ? 'Claude reads the vendor, date and total (or the check number, payee and amount) and finds the matching bank transaction.' : 'Link each one to its transaction. (Connect Claude to have them read automatically.)'}</span>
     </label>
     <p class="kindpick"><label for="dockind">Uploads are</label> <select id="dockind"><option value="">Sorted by Ledger</option><option value="receipt">Receipts</option><option value="check">Checks</option><option value="document">Other documents</option></select></p>` : ''}
     <div class="toolbar"><select id="docfilter" aria-label="Show">

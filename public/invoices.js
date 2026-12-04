@@ -1,5 +1,5 @@
 // Invoices: list, editor, client link, payments and deposit matching.
-import { $, $$, esc, fmt, niceDate, api, toast, can, B, today, dialog, closeDialog } from './lib.js';
+import { $, $$, esc, fmt, niceDate, api, toast, can, B, today, dialog, closeDialog, pickFile, SHEETS } from './lib.js';
 
 const STATE = { draft: 'Draft', sent: 'Sent', partial: 'Partly paid', overdue: 'Overdue', paid: 'Paid', void: 'Void' };
 let root, opts, cache = { invoices: [], customers: [] };
@@ -10,7 +10,9 @@ export async function show(el, o) {
   cache = { invoices: list.invoices, customers: customers.customers };
   const t = list.totals;
   root.innerHTML = `
-    <div class="viewhead"><h1>Invoices</h1>${can('write') ? '<button class="btn primary" id="newinv">New invoice</button>' : ''}</div>
+    <div class="viewhead"><h1>Invoices</h1><div class="headbtns">
+      ${can('write') ? '<button class="btn ghost" id="upcust">Upload customers</button><button class="btn ghost" id="upinv">Upload past invoices</button><button class="btn primary" id="newinv">New invoice</button>' : ''}
+      <a class="btn ghost" href="${B('/invoices/export.xlsx')}">Excel</a><a class="btn ghost" href="${B('/invoices/export.csv')}">CSV</a></div></div>
     <div class="kpis">
       <div class="kpi"><div class="l">Outstanding</div><div class="v">${fmt(t.outstanding)}</div></div>
       <div class="kpi out"><div class="l">Overdue</div><div class="v">${fmt(t.overdue)}</div></div>
@@ -28,6 +30,8 @@ export async function show(el, o) {
         || `<tr><td colspan="7" class="hint pad">No invoices yet.${can('write') ? ' Click “New invoice” to bill a customer. You get a link to send them, and Ledger spots their payment when it hits your bank.' : ''}</td></tr>`}</tbody>
     </table></div>`;
   $('#newinv', root)?.addEventListener('click', () => editor(null));
+  $('#upcust', root)?.addEventListener('click', () => uploadSheet('customers'));
+  $('#upinv', root)?.addEventListener('click', () => uploadSheet('invoices'));
   $$('tr[data-id]', root).forEach(tr => tr.onclick = () => editor(Number(tr.dataset.id)));
   $$('[data-match]', root).forEach(b => b.onclick = async () => {
     const m = matches.matches[+b.dataset.match];
@@ -143,5 +147,41 @@ function payment(inv) {
       toast(r.invoice.state === 'paid' ? `Invoice ${inv.number} is paid in full.` : `Payment recorded. ${fmt(r.invoice.balance)} still due.`);
       await opts.reload(); await show(root, opts);
     } catch (err) { $('#perr', el).textContent = err.message; }
+  };
+}
+
+// Customers or past invoices from a spreadsheet: preview first, then import.
+async function uploadSheet(kind) {
+  const file = await pickFile(SHEETS);
+  if (!file) return;
+  const send = async dry => {
+    const fd = new FormData();
+    fd.append('file', file);
+    if (dry) fd.append('dryRun', '1');
+    return api(B(`/${kind}/import`), { method: 'POST', body: fd });
+  };
+  let pv;
+  try { pv = await send(true); } catch (e) { return toast(e.message); }
+  const cols = Object.entries(pv.columns).map(([k, v]) => `<b>${esc(v)}</b> as ${k}`).join(', ');
+  const table = kind === 'customers'
+    ? `<thead><tr><th>Name</th><th>Email</th><th>Phone</th><th>Address</th><th></th></tr></thead><tbody>${pv.customers.map(c => `<tr class="${c.exists ? 'dup' : ''}">
+        <td>${esc(c.name)}</td><td>${esc(c.email)}</td><td>${esc(c.phone)}</td><td>${esc(c.address).replace(/\n/g, ', ')}</td><td>${c.exists ? 'Already here: fills in blanks' : ''}</td></tr>`).join('')}</tbody>`
+    : `<thead><tr><th>#</th><th>Customer</th><th>Issued</th><th>Due</th><th class="num">Total</th><th class="num">Paid</th><th></th></tr></thead><tbody>${pv.invoices.map(i => `<tr class="${i.exists ? 'dup' : ''}">
+        <td>${esc(i.number || 'new #')}</td><td>${esc(i.customer)}</td><td>${niceDate(i.issue_date)}</td><td>${niceDate(i.due_date)}</td><td class="num">${fmt(i.total)}</td><td class="num">${fmt(i.paidAmount)}</td>
+        <td>${i.exists ? 'Already here: skipped' : i.status === 'void' ? 'Void' : i.lines.length > 1 ? `${i.lines.length} lines` : ''}</td></tr>`).join('')}</tbody>`;
+  const n = kind === 'customers' ? pv.total : pv.new;
+  const el = dialog(`<h2>Upload ${kind === 'customers' ? 'customers' : 'past invoices'} from ${esc(file.name)}</h2>
+    <p class="hint">Found columns: ${cols}.${kind === 'invoices' ? ' Rows with the same invoice number become one invoice with several lines. Paid, Balance or Status columns record what was paid.' : ''}</p>
+    <div class="importlist"><table>${table}</table></div>
+    ${pv.total > 300 ? `<p class="hint">Showing the first 300 of ${pv.total}.</p>` : ''}
+    <div class="dlgfoot"><button class="btn ghost" data-close>Cancel</button><button class="btn primary" id="upgo" ${n ? '' : 'disabled'}>Import ${n} ${kind === 'customers' ? 'customer' : 'invoice'}${n === 1 ? '' : 's'}</button></div>`, { wide: true });
+  $('#upgo', el).onclick = async () => {
+    $('#upgo', el).disabled = true;
+    try {
+      const r = await send(false);
+      closeDialog();
+      toast(kind === 'customers' ? `Added ${r.added} customer${r.added === 1 ? '' : 's'}${r.updated ? `, updated ${r.updated}` : ''}.` : `Added ${r.added} invoice${r.added === 1 ? '' : 's'}${r.skipped ? `, skipped ${r.skipped} already here` : ''}.`);
+      await show(root, opts);
+    } catch (e) { toast(e.message); $('#upgo', el).disabled = false; }
   };
 }

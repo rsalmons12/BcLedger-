@@ -309,3 +309,102 @@ test('Square sync', { skip }, async () => {
     assert.equal(seenAuth, 'Bearer good-token-123456789012345');
   } finally { mock.close(); delete process.env.SQUARE_API_BASE; }
 });
+
+test('any report, with its own categories and a column picker', { skip }, async () => {
+  const a = S.a, B = `/api/b/${S.book}`;
+  const csv = 'Monthly expense report\nPrepared by: Office\n\nDate,Vendor,Category,Total,Notes\n04/02/2026,Staples,Office Supplies,"$45.10",paper\n04/03/2026,Joe Diner,meals,22.50,client lunch\n04/04/2026,Mystery Co,Widgets,10,\n';
+  const form = new FormData(); form.append('files', new Blob([csv]), 'April expenses.csv');
+  const prev = (await a(`${B}/preview`, { form })).data.files[0];
+  assert.equal(prev.rows.length, 3);
+  assert.equal(prev.map.category, 2);
+  assert.deepEqual(prev.rows.map(r => r.matched), ['Office expense', 'Meals', null]);
+  assert.equal(prev.columns[3], 'Total');
+
+  // Pick columns by hand: no category this time
+  const f2 = new FormData(); f2.append('files', new Blob([csv]), 'April expenses.csv'); f2.append('mapping', JSON.stringify({ start: prev.start, date: 0, desc: 1, amount: 3, category: -1, memo: 4 }));
+  const p2 = (await a(`${B}/preview`, { form: f2 })).data.files[0];
+  assert.equal(p2.rows[0].description, 'Staples · paper');
+  assert.equal(p2.rows[0].category, undefined);
+
+  const imp = await a(`${B}/import`, { json: { files: [{ ...prev, flip: true }] } });
+  assert.equal(imp.data.summary[0].added, 3);
+  const tx = (await a(`${B}/data`)).data.transactions.filter(t => t.account === 'April expenses');
+  assert.equal(tx.find(t => /Staples/.test(t.description)).category, 'Office expense');
+  assert.equal(tx.find(t => /Staples/.test(t.description)).amount, -45.1);
+});
+
+test('checks, customers and invoices from spreadsheets', { skip }, async () => {
+  const a = S.a, B = `/api/b/${S.book}`;
+  const up = (url, text, name, extra = {}) => { const f = new FormData(); f.append('file', new Blob([text]), name); for (const [k, v] of Object.entries(extra)) f.append(k, v); return a(url, { form: f }); };
+
+  const checks = 'Check No.,Date,Payee,Amount,Memo,Category\n2001,05/01/2026,Ace Plumbing,"$1,200.00",Water heater,\n2002,05/02/2026,Office Depot,85.25,,Office Supplies\n2003,,Bad Row,10,,\n,,,Total,"1,295.25"\n';
+  const pv = await up(`${B}/checks/preview`, checks, 'checks.csv');
+  assert.equal(pv.status, 200, JSON.stringify(pv.data));
+  assert.equal(pv.data.rows.length, 3);
+  assert.equal(pv.data.rows[2].problem, 'Date not readable');
+  assert.equal(pv.data.rows[1].matchedCategory, 'Office expense');
+  const ci = await a(`${B}/checks/import`, { json: { rows: pv.data.rows.filter(r => !r.problem), account: 'Checking' } });
+  assert.equal(ci.data.added, 2);
+  const again = await a(`${B}/checks/import`, { json: { rows: pv.data.rows.filter(r => !r.problem) } });
+  assert.deepEqual(again.data.duplicates, ['2001', '2002']);
+
+  const cust = 'Customer Name,Email,Phone,Street,City,State,Zip\nInitech,pay@initech.com,555-1000,1 Loop Rd,Austin,TX,78701\nGlobex,ap@globex.com,,,,,\n';
+  const cdry = await up(`${B}/customers/import`, cust, 'customers.csv', { dryRun: '1' });
+  assert.equal(cdry.data.total, 2);
+  assert.equal(cdry.data.new, 1, 'Globex already exists');
+  assert.equal(cdry.data.customers[0].address, '1 Loop Rd\nAustin, TX 78701');
+  const cimp = await up(`${B}/customers/import`, cust, 'customers.csv');
+  assert.deepEqual(cimp.data, { added: 1, updated: 1 });
+
+  const inv = 'Invoice #,Customer,Invoice Date,Due Date,Description,Qty,Rate,Amount,Status\n5001,Initech,01/10/2026,02/09/2026,Consulting,10,100,1000,Paid\n5001,Initech,01/10/2026,02/09/2026,Travel,,,250,Paid\n5002,Globex,02/01/2026,,Design,,,800,Open\n1001,Globex,02/01/2026,,Dup,,,5,Open\n';
+  const idry = await up(`${B}/invoices/import`, inv, 'invoices.csv', { dryRun: '1' });
+  assert.equal(idry.status, 200, JSON.stringify(idry.data));
+  assert.equal(idry.data.total, 3);
+  assert.equal(idry.data.invoices[0].total, 1250);
+  assert.equal(idry.data.invoices[0].paidAmount, 1250);
+  assert.equal(idry.data.invoices[2].exists, true, 'invoice 1001 is already in the books');
+  const iimp = await up(`${B}/invoices/import`, inv, 'invoices.csv');
+  assert.deepEqual(iimp.data, { added: 2, skipped: 1 });
+  const list = (await a(`${B}/invoices`)).data.invoices;
+  assert.equal(list.find(i => i.number === '5001').state, 'paid');
+  assert.equal(list.find(i => i.number === '5002').due_date, '2026-03-03');
+  const next = await a(`${B}/invoices`, { json: { customer_name: 'Initech', lines: [{ description: 'x', quantity: 1, unit_price: 1 }] } });
+  assert.equal(next.data.invoice.number, '5003', 'numbering continues after imported invoices');
+});
+
+test('Excel downloads and spreadsheet files', { skip }, async () => {
+  const a = S.a, B = `/api/b/${S.book}`;
+  const isXlsx = r => r.status === 200 && /spreadsheetml/.test(r.headers.get('content-type')) && r.buf.subarray(0, 2).toString() === 'PK';
+  for (const url of ['/reports/pnl?from=2026-01-01&to=2026-12-31&by=quarter&format=xlsx', '/reports/tax?year=2026&format=xlsx', '/export.xlsx', '/checks/export.xlsx', '/invoices/export.xlsx']) {
+    assert.ok(isXlsx(await a(B + url)), url);
+  }
+  assert.match((await a(`${B}/checks/export.csv`)).data, /^Check #,Date,Pay to/);
+  assert.match((await a(`${B}/invoices/export.csv`)).data, /5001,Initech/);
+
+  // The xlsx we write can be read back in as a statement
+  const back = await a(`${B}/export.xlsx`);
+  const form = new FormData(); form.append('files', new Blob([back.buf]), 'roundtrip.xlsx');
+  const prev = (await a(`${B}/preview`, { form })).data.files[0];
+  assert.ok(prev.rows.length > 50, `read ${prev.rows.length} rows back`);
+  assert.ok(prev.rows.some(r => r.matched), 'its Category column is used');
+
+  // Any file can be stored; spreadsheets can be previewed
+  const f = new FormData();
+  f.append('files', new Blob(['Item,Cost\nWidget,5\n']), 'price list.csv');
+  f.append('files', new Blob(['PK\u0003\u0004fake']), 'contract.docx');
+  const up = (await a(`${B}/attachments`, { form: f })).data.uploaded;
+  const t = await a(`${B}/attachments/${up[0].id}/table`);
+  assert.deepEqual(t.data.rows, [['Item', 'Cost'], ['Widget', '5']]);
+  const doc = await a(`${B}/attachments/${up[1].id}/file`);
+  assert.match(doc.headers.get('content-disposition'), /^attachment/);
+  assert.equal((await a(`${B}/attachments/${up[1].id}/table`)).status, 400);
+});
+
+test('reports with unusual headings are still read from their data', async () => {
+  const { parseCSV } = await import('../lib/parse.js');
+  const p = parseCSV('Expense report - March\n\nWhen,Merchant,Category,Notes,Total\n2026-03-02,Staples,Office Supplies,printer paper,-42.10\n2026-03-09,Joe Electric,Contract labor,rewire,-450\n2026-03-12,Client ABC,Sales,deposit,1200\n');
+  assert.equal(p.rows.length, 3);
+  assert.deepEqual(p.rows.map(r => r.amount), [-42.1, -450, 1200]);
+  assert.equal(p.rows[1].category, 'Contract labor');
+  assert.equal(p.rows[0].description, 'Staples · printer paper');
+});

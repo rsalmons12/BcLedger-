@@ -68,15 +68,24 @@ The files in `samples/` are fake statements to try it with.
 ## Invoices, reports, budgets, receipts
 
 - **Invoices**: numbered automatically, with a private link your customer can open and print. When a bank deposit matches an open invoice, Ledger suggests marking it paid.
-- **Reports**: profit & loss by month, quarter or year, and a Schedule C summary for the tax year. Both download as CSV.
+- **Reports**: profit & loss by month, quarter or year, and a Schedule C summary for the tax year. Both download as Excel or CSV.
 - **Budgets**: a monthly amount per category; the overview flags anything over.
-- **Receipts & checks**: drop photos or PDFs. With Claude connected, Ledger reads the vendor, date and total (or check number, payee and amount) and finds the matching bank transaction. Cash receipts can become expenses in one click.
+- **Receipts & checks**: drop photos or PDFs. With Claude connected, Ledger reads the vendor, date and total (or check number, payee and amount) and finds the matching bank transaction. Cash receipts can become expenses in one click. Any other file (Excel, CSV, Word, contracts) can be stored too, and spreadsheets can be looked at without downloading them.
+
+## Spreadsheets in and out
+
+- **Any report gets sorted**: drop an expense report, sales report, payroll summary or QuickBooks export on the Overview tab, as CSV or Excel. Ledger finds the date, description and amount columns, even under headings like "When" or "Total". If the report has its own Category column, each line goes into the matching bucket. If Ledger picks the wrong column, open "Columns" in the preview and choose the right ones.
+- **Checks**: "Upload checks from a spreadsheet" on the Checks tab reads check #, date, pay to, amount, memo and category. Checks the bank already paid are matched to the statement line. Checks already in the register are skipped.
+- **Customers and past invoices**: two buttons on the Invoices tab. Rows with the same invoice number become one invoice with several lines. A Paid, Balance or Status column records what was paid. Qty × Rate works when there is no Amount column.
+- **Downloads**: transactions, the check register, invoices, profit & loss and the tax summary all download as Excel (with money and date formats) or CSV.
+
+Old Excel files (.xls) can't be read: open them in Excel and save as .xlsx or CSV.
 
 ## What it reads
 
 | Format | Notes |
 |---|---|
-| CSV / TSV | Columns are detected automatically: date, description, and either one amount column or separate debit/credit columns. Extra lines at the top are skipped. |
+| CSV / TSV / Excel (.xlsx) | Columns are detected automatically: date, description, and either one amount column or separate debit/credit columns. Extra lines at the top are skipped. |
 | OFX, QFX, QBO | The "Quicken" / "QuickBooks" download most banks offer. Most reliable format. |
 | PDF | With Claude on, Claude reads the statement itself. Without it, Ledger reads the PDF text, which works when each transaction is on its own line. |
 

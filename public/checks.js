@@ -1,5 +1,5 @@
 // Check register: write it down when you write the check.
-import { $, $$, esc, fmt, niceDate, api, toast, can, B, today, dialog, closeDialog, catOptions } from './lib.js';
+import { $, $$, esc, fmt, niceDate, api, toast, can, B, today, dialog, closeDialog, catOptions, pickFile, SHEETS } from './lib.js';
 import * as documents from './documents.js';
 
 let root, opts, show_ = 'all';
@@ -11,7 +11,7 @@ export async function show(el, o) {
   const list = reg.checks.filter(c => show_ === 'all' || (show_ === 'open' ? !c.cleared_on && !c.voided : show_ === 'cleared' ? c.cleared_on : c.voided));
   const status = c => c.voided ? '<span class="state void">Void</span>' : c.cleared_on ? `<span class="state paid">Cleared</span><span class="meta">${niceDate(c.cleared_on)}</span>` : '<span class="state sent">Outstanding</span>';
   el.innerHTML = `
-    <div class="viewhead"><h1>Checks</h1></div>
+    <div class="viewhead"><h1>Checks</h1><div class="headbtns">${can('write') ? '<button class="btn ghost" id="ckupload">Upload checks from a spreadsheet</button>' : ''}</div></div>
     ${can('write') ? `<form class="panel checkform" id="ckform">
       <div class="ph"><h2>Write a check</h2><span class="hint">Key it in when you write it. It counts in your reports right away, and clears itself when the bank statement shows it.</span></div>
       <div class="ckgrid">
@@ -38,7 +38,7 @@ export async function show(el, o) {
         ${can('write') ? `<button class="btn" data-fill="${esc(t.id)}">Fill in</button>` : ''}</li>`).join('')}</ul></div>` : ''}
     <div class="toolbar"><select id="ckshow" aria-label="Show">
       <option value="all">All checks</option><option value="open">Outstanding</option><option value="cleared">Cleared</option><option value="void">Void</option></select>
-      <a class="btn ghost" id="ckcsv" href="#">Download CSV</a></div>
+      <span class="dl"><a class="btn ghost" id="ckxlsx">Excel</a><a class="btn ghost" id="ckcsv">CSV</a></span></div>
     <div class="scroll"><table class="tx checks">
       <thead><tr><th>#</th><th>Date</th><th>Pay to</th><th>Category</th><th>Status</th><th class="num">Amount</th><th></th></tr></thead>
       <tbody>${list.map(c => `<tr data-id="${esc(c.id)}" class="${c.voided ? 'voided' : ''}">
@@ -51,7 +51,9 @@ export async function show(el, o) {
 
   $('#ckshow', el).value = show_;
   $('#ckshow', el).onchange = e => { show_ = e.target.value; show(el, opts); };
-  $('#ckcsv', el).onclick = e => { e.preventDefault(); downloadCSV(reg.checks); };
+  $('#ckcsv', el).href = B('/checks/export.csv');
+  $('#ckxlsx', el).href = B('/checks/export.xlsx');
+  $('#ckupload', el)?.addEventListener('click', () => uploadSheet(reg));
 
   const form = $('#ckform', el);
   if (form) {
@@ -61,11 +63,15 @@ export async function show(el, o) {
       const p = $('#ckpayee', el).value.trim();
       if (!p || $('#ckcat', el).value) { $('#ckguess', el).textContent = ''; return; }
       t = setTimeout(async () => {
-        const g = await api(B(`/suggest-category?amount=-1&description=${encodeURIComponent(p)}`)).catch(() => null);
+        const ask = d => api(B(`/suggest-category?amount=-1&description=${encodeURIComponent(d)}`)).catch(() => null);
+        const memo = $('#ckmemo', el).value.trim();
+        let g = await ask(p);
+        if (g?.category === 'Uncategorized' && memo) g = await ask(`${p} ${memo}`);
         $('#ckguess', el).textContent = g && g.category !== 'Uncategorized' ? `Will be filed as ${g.category}` : 'Pick a category, or it goes to Uncategorized';
       }, 250);
     };
     $('#ckpayee', el).oninput = guess;
+    $('#ckmemo', el).oninput = guess;
     $('#ckcat', el).onchange = guess;
     form.onsubmit = async e => {
       e.preventDefault();
@@ -129,13 +135,30 @@ function edit(c, cats) {
   };
 }
 
-function downloadCSV(checks) {
-  const q = v => { let s = String(v ?? ''); if (/^[=+\-@]/.test(s) && !/^-?\d/.test(s)) s = "'" + s; return /[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s; };
-  const rows = [['Check #', 'Date', 'Pay to', 'Amount', 'Category', 'Memo', 'Account', 'Status', 'Cleared'],
-    ...checks.map(c => [c.check_no, c.date, c.payee, (-c.amount).toFixed(2), c.category, c.note, c.account, c.voided ? 'Void' : c.cleared_on ? 'Cleared' : 'Outstanding', c.cleared_on || ''])];
-  const a = document.createElement('a');
-  a.href = URL.createObjectURL(new Blob([rows.map(r => r.map(q).join(',')).join('\n')], { type: 'text/csv' }));
-  a.download = 'check-register.csv';
-  a.click();
-  setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+async function uploadSheet(reg) {
+  const file = await pickFile(SHEETS);
+  if (!file) return;
+  const fd = new FormData();
+  fd.append('file', file);
+  let pv;
+  try { pv = await api(B('/checks/preview'), { method: 'POST', body: fd }); } catch (e) { return toast(e.message); }
+  const good = pv.rows.filter(r => !r.problem);
+  const el = dialog(`<h2>Upload checks from ${esc(file.name)}</h2>
+    <p class="hint">Found columns: ${Object.entries(pv.columns).map(([k, v]) => `<b>${esc(v)}</b> as ${k.replace('_', ' ')}`).join(', ')}.
+      Checks already in the register are skipped. Checks the bank already paid are matched to the statement.</p>
+    <div class="importlist"><table><thead><tr><th>#</th><th>Date</th><th>Pay to</th><th class="num">Amount</th><th>Category</th><th></th></tr></thead>
+      <tbody>${pv.rows.map(r => `<tr class="${r.problem ? 'bad' : ''}"><td>${esc(r.check_no)}</td><td>${esc(r.date)}</td><td>${esc(r.payee)}${r.memo ? `<span class="hint"> · ${esc(r.memo)}</span>` : ''}</td>
+        <td class="num">${fmt(r.amount)}</td><td>${r.matchedCategory ? esc(r.matchedCategory) : r.category ? `<span class="hint">${esc(r.category)} → Ledger picks</span>` : '<span class="hint">Ledger picks</span>'}</td><td>${r.problem ? esc(r.problem) : ''}</td></tr>`).join('')}</tbody></table></div>
+    ${pv.rows.length - good.length ? `<p class="err">${pv.rows.length - good.length} row(s) can't be imported and will be skipped. Fix them in the file and upload again if needed.</p>` : ''}
+    <label class="field">Bank account (where the file doesn't say)<input id="upacct" value="${esc(reg.accounts[0] || 'Checking')}"></label>
+    <div class="dlgfoot"><button class="btn ghost" data-close>Cancel</button><button class="btn primary" id="upgo" ${good.length ? '' : 'disabled'}>Import ${good.length} check${good.length === 1 ? '' : 's'}</button></div>`, { wide: true });
+  $('#upgo', el).onclick = async () => {
+    $('#upgo', el).disabled = true;
+    try {
+      const r = await api(B('/checks/import'), { json: { rows: good, account: $('#upacct', el).value } });
+      closeDialog();
+      await opts.reload(); await show(root, opts);
+      toast(`Added ${r.added} check${r.added === 1 ? '' : 's'}${r.matched ? `, matched ${r.matched} the bank already paid` : ''}${r.duplicates.length ? `, skipped ${r.duplicates.length} already in the register` : ''}${r.failed.length ? `, ${r.failed.length} couldn't be read` : ''}.`);
+    } catch (e) { toast(e.message); $('#upgo', el).disabled = false; }
+  };
 }

@@ -19,7 +19,7 @@ export async function show(el) {
   el.innerHTML = `
     <div class="viewhead"><h1>Reports</h1></div>
     <div class="panel">
-      <div class="ph"><h2>Profit &amp; loss</h2><a class="btn ghost" id="pnlcsv">Download CSV</a></div>
+      <div class="ph"><h2>Profit &amp; loss</h2><span class="dl"><a class="btn ghost" id="pnlxlsx">Excel</a><a class="btn ghost" id="pnlcsv">CSV</a></span></div>
       <div class="toolbar">
         <select id="rpreset" aria-label="Period">${Object.keys(PRESETS).map(k => `<option${k === st.preset ? ' selected' : ''}>${k}</option>`).join('')}<option${st.preset === 'Custom' ? ' selected' : ''}>Custom</option></select>
         <input type="date" id="rfrom" value="${st.from}" aria-label="From"><input type="date" id="rto" value="${st.to}" aria-label="To">
@@ -28,7 +28,7 @@ export async function show(el) {
       <div id="pnl"></div>
     </div>
     <div class="panel">
-      <div class="ph"><h2>Tax summary (Schedule C)</h2><a class="btn ghost" id="taxcsv">Download CSV</a></div>
+      <div class="ph"><h2>Tax summary (Schedule C)</h2><span class="dl"><a class="btn ghost" id="taxxlsx">Excel</a><a class="btn ghost" id="taxcsv">CSV</a></span></div>
       <div class="toolbar"><select id="tyear" aria-label="Tax year">${[0, 1, 2, 3].map(i => `<option${String(y - i) === st.year ? ' selected' : ''}>${y - i}</option>`).join('')}</select>
         <span class="hint">A starting point for you or your accountant. Meals count at 50%. Not tax advice.</span></div>
       <div id="tax"></div>
@@ -37,6 +37,8 @@ export async function show(el) {
     $('#rfrom', el).value = st.from; $('#rto', el).value = st.to;
     $('#pnlcsv', el).href = B(`/reports/pnl?from=${st.from}&to=${st.to}&by=${st.by}&format=csv`);
     $('#taxcsv', el).href = B(`/reports/tax?year=${st.year}&format=csv`);
+    $('#pnlxlsx', el).href = B(`/reports/pnl?from=${st.from}&to=${st.to}&by=${st.by}&format=xlsx`);
+    $('#taxxlsx', el).href = B(`/reports/tax?year=${st.year}&format=xlsx`);
   };
   $('#rpreset', el).onchange = e => { st.preset = e.target.value; if (PRESETS[st.preset]) [st.from, st.to] = PRESETS[st.preset]; sync(); pnl(el); };
   $('#rfrom', el).onchange = e => { st.from = e.target.value; st.preset = 'Custom'; $('#rpreset', el).value = 'Custom'; sync(); pnl(el); };
