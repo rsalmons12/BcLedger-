@@ -293,3 +293,15 @@ td.acts{white-space:nowrap}
 body.notov #period,body.notov #export{display:none}
 .tabs a{flex:none}
 @media (max-width:600px){.top .topctl{margin-left:0}}
+/* Checks */
+.checkform{margin-bottom:20px}
+.ckgrid{display:grid;grid-template-columns:8em 11em minmax(14em,2fr) 9em minmax(12em,1fr);gap:12px;align-items:start}
+.ckgrid .ckmemo{grid-column:1 / 4}
+.ckgrid .field .hint{font-weight:400;font-size:13px}
+.checks tr.voided td{color:var(--mute);text-decoration:line-through}
+.checks tr.voided td.acts{text-decoration:none}
+.sqbox{border-top:1px solid var(--line);padding-top:14px;margin-top:6px;display:grid;gap:8px}
+.sqbox h3{display:flex;align-items:center;gap:10px}
+.sqbox p{margin:0}
+.steps{margin:8px 0 0;padding-left:1.3em;font-size:14px;display:grid;gap:4px}
+@media (max-width:900px){.ckgrid{grid-template-columns:1fr 1fr}.ckgrid .ckpayee,.ckgrid .ckmemo{grid-column:1 / -1}}

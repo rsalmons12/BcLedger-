@@ -10,6 +10,8 @@ import { ledgerRoutes } from './routes/ledger.js';
 import { reportsRoutes } from './routes/reports.js';
 import { invoicesRoutes } from './routes/invoices.js';
 import { attachmentsRoutes } from './routes/attachments.js';
+import { checksRoutes } from './routes/checks.js';
+import { squareRoutes, startSquareSync } from './routes/square.js';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const pub = path.join(here, 'public');
@@ -49,6 +51,10 @@ export function createApp(pool) {
   app.use(reportsRoutes(pool, pass));
   app.use(invoicesRoutes(pool, pass, ledger));
   app.use(attachmentsRoutes(pool));
+  app.use(checksRoutes(pool, ledger));
+  const square = squareRoutes(pool, ledger);
+  app.use(square);
+  app.square = square;
 
   app.use('/api', (req, res) => res.status(404).json({ error: 'Not found' }));
   app.use((err, req, res, next) => {
@@ -65,7 +71,9 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
   await migrate(pool);
   const port = Number(process.env.PORT) || 3000;
   const host = process.env.HOST || (process.env.NODE_ENV === 'production' ? '0.0.0.0' : '127.0.0.1');
-  createApp(pool).listen(port, host, () => {
+  const app = createApp(pool);
+  startSquareSync(pool, app.square);
+  app.listen(port, host, () => {
     console.log(`Ledger is running at http://${host === '0.0.0.0' ? 'localhost' : host}:${port}`);
     console.log(aiEnabled() ? 'Claude features: on' : 'Claude features: off (set ANTHROPIC_API_KEY to turn on)');
   });

@@ -120,7 +120,7 @@ export async function show(el, o) {
   root = el; opts = o;
   const { attachments, ai } = await api(B('/attachments' + (filter === 'unlinked' ? '?unlinked=1' : filter ? `?kind=${filter}` : '')));
   el.innerHTML = `
-    <div class="viewhead"><h1>Receipts &amp; checks</h1></div>
+    <div class="viewhead"><h1>Receipts &amp; files</h1><a class="btn ghost" href="#checks">Check register</a></div>
     ${can('write') ? `<label class="dropzone small" id="docdrop">
       <input type="file" id="docfile" multiple accept="image/*,application/pdf,.heic,.doc,.docx,.xlsx,.csv,.txt">
       <span class="dz-big">Drop receipts, checks, bills, contracts</span>

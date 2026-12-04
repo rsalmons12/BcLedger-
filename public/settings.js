@@ -44,12 +44,15 @@ export async function show(el, opts) {
           <label class="field">Next invoice number<input id="bnext" type="number" min="1" value="${book.next_invoice_no}" ${edit ? '' : 'disabled'}></label>
           ${edit ? '<button class="btn primary">Save details</button>' : ''}
         </form>
+        <div id="squarePanel"></div>
         ${can('owner') ? `<details class="danger"><summary>Delete this business</summary>
           <p>This permanently deletes every transaction, invoice, receipt and person's access in <b>${esc(book.name)}</b>. Download your CSVs first.</p>
           <form id="delbiz" class="addrow"><input id="delname" placeholder="Type the business name to confirm" aria-label="Business name"><button class="btn ghost danger">Delete forever</button></form>
         </details>` : ''}
       </div>
     </div>`;
+
+  square($('#squarePanel', el), opts);
 
   const help = () => { const r = $('#prole', el); if (r) $('#rolehelp', el).textContent = ROLES[r.value][1]; };
   $('#prole', el)?.addEventListener('change', help); help();
@@ -139,5 +142,50 @@ async function admin(el) {
         await api(`/api/admin/users/${uid}`, { method: 'DELETE' }); toast('Login deleted.'); await admin(el);
       }
     } catch (e) { toast(e.message); }
+  });
+}
+
+// Square: connect with an access token, then sales sync on their own.
+async function square(el, opts) {
+  const st = await api(B('/square'));
+  const edit = can('settings');
+  if (!st.connected) {
+    el.innerHTML = `<div class="sqbox"><h3>Square</h3>
+      <p class="hint">Bring in your Square sales automatically: each day's sales as income, Square's fees as an expense, and payouts to your bank marked as transfers so nothing is counted twice.</p>
+      ${edit ? `<details><summary>How to get your Square access token</summary><ol class="steps">
+        <li>On a computer, go to <b>developer.squareup.com</b> and sign in with your normal Square login.</li>
+        <li>Click <b>+ Create an app</b> (or open one), name it “Ledger”.</li>
+        <li>At the top, switch from <b>Sandbox</b> to <b>Production</b>.</li>
+        <li>Under <b>Credentials</b>, copy the <b>Production Access token</b> (starts with EAAA).</li>
+        <li>Paste it below. Only this server can read it; it's stored encrypted.</li></ol></details>
+      <form id="sqform" class="dlgform"><label class="field">Square access token<input id="sqtoken" type="password" autocomplete="off" required placeholder="EAAA…"></label>
+      <label class="field">Bring in sales starting<input type="date" id="sqfrom" value="${new Date().getFullYear()}-01-01"></label>
+      <p class="err" id="sqerr" role="alert"></p><button class="btn primary">Connect Square</button></form>` : '<p class="hint">An owner or manager can connect it.</p>'}</div>`;
+    $('#sqform', el)?.addEventListener('submit', async e => {
+      e.preventDefault();
+      const btn = $('button', e.target); btn.disabled = true; btn.textContent = 'Connecting and bringing in sales…';
+      try {
+        const r = await api(B('/square'), { json: { token: $('#sqtoken', el).value, from: $('#sqfrom', el).value } });
+        await opts.reload();
+        toast(r.summary ? `Connected to ${r.account_name}. Brought in ${r.summary.days} days of sales (${new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD' }).format(r.summary.sales)}).` : `Connected, but: ${r.error}`);
+        await square(el, opts);
+      } catch (err) { $('#sqerr', el).textContent = err.message; btn.disabled = false; btn.textContent = 'Connect Square'; }
+    });
+    return;
+  }
+  el.innerHTML = `<div class="sqbox connected"><h3>Square <span class="state paid">Connected</span></h3>
+    <p><b>${esc(st.account_name)}</b>${st.settings?.locations?.length ? ` · ${esc(st.settings.locations.join(', '))}` : ''}</p>
+    <p class="hint">${st.last_sync_at ? `Last synced ${new Date(st.last_sync_at).toLocaleString()}, through ${niceDate(st.synced_through)}.` : 'Not synced yet.'} Syncs by itself every few hours. ${st.transactions} entries in the “Square” account.</p>
+    ${st.last_error ? `<p class="err">Last sync failed: ${esc(st.last_error)}</p>` : ''}
+    <div class="addrow">${can('write') ? '<button class="btn" id="sqsync">Sync now</button>' : ''}${edit ? '<button class="btn ghost danger" id="sqoff">Disconnect</button>' : ''}</div></div>`;
+  $('#sqsync', el)?.addEventListener('click', async e => {
+    e.target.disabled = true; e.target.textContent = 'Syncing…';
+    try { const r = await api(B('/square/sync'), { json: {} }); await opts.reload(); toast(`Square synced: ${r.days} days updated.`); } catch (err) { toast(err.message); }
+    await square(el, opts);
+  });
+  $('#sqoff', el)?.addEventListener('click', async () => {
+    if (!confirm('Disconnect Square? Sales already brought in stay in your books.')) return;
+    await api(B('/square'), { method: 'DELETE', json: {} });
+    await square(el, opts);
   });
 }

@@ -10,6 +10,12 @@ import { parseCSV, parseOFX, parsePDFLines, parseXLSX, pdfToLines, guessFlip } f
 import { aiEnabled, extractFromPDF, categorizeWithClaude } from '../lib/ai.js';
 
 const SOURCES = ['auto', 'rule', 'claude', 'manual'];
+
+// "CHECK 1042", "CHK #1042", "Check No. 1042" → "1042"
+export function checkNumber(description) {
+  const m = String(description).match(/\b(?:check|chk|ck|cheque)\s*(?:no\.?|number|num|#)?\s*#?\s*0*(\d{1,10})\b/i);
+  return m ? m[1] : null;
+}
 const ISO = /^\d{4}-\d{2}-\d{2}$/;
 
 export function ledgerRoutes(pool, loadBook) {
@@ -59,8 +65,8 @@ export function ledgerRoutes(pool, loadBook) {
              COUNT(t.id)::int AS remaining, MIN(t.date) AS first, MAX(t.date) AS last
            FROM imports i LEFT JOIN transactions t ON t.import_id = i.id AND t.book_id = i.book_id
            WHERE i.book_id = $1 GROUP BY i.id ORDER BY i.id DESC`, [id]),
-      all(`SELECT id, account, date, description, amount, category, source, note, import_id
-           FROM transactions WHERE book_id = $1 ORDER BY date DESC, created_at DESC, id`, [id]),
+      all(`SELECT id, account, date, description, amount, category, source, note, import_id, check_no, payee, cleared_on
+           FROM transactions WHERE book_id = $1 AND NOT voided ORDER BY date DESC, created_at DESC, id`, [id]),
       all('SELECT transaction_id, COUNT(*)::int n FROM attachments WHERE book_id = $1 AND transaction_id IS NOT NULL GROUP BY transaction_id', [id]),
     ]);
     const files = Object.fromEntries(attachments.map(a => [a.transaction_id, a.n]));
@@ -104,11 +110,25 @@ export function ledgerRoutes(pool, loadBook) {
 
   async function insertRows(c, bookId, importId, account, rows, rules, names) {
     const seen = new Map(), cols = { id: [], date: [], description: [], amount: [], category: [], source: [] };
+    // Checks keyed in the register that the bank hasn't shown yet.
+    const { rows: open } = await c.query(
+      'SELECT id, check_no, amount FROM transactions WHERE book_id = $1 AND check_no IS NOT NULL AND cleared_on IS NULL AND NOT voided', [bookId]);
+    const outstanding = new Map(open.map(t => [`${t.check_no.replace(/^0+/, '')}|${t.amount.toFixed(2)}`, t.id]));
+    let cleared = 0;
     for (const x of rows.slice(0, 20000)) {
       const amount = Math.round(x.amount * 100) / 100;
       const date = String(x.date).slice(0, 10);
       if (!ISO.test(date) || !Number.isFinite(amount) || !amount) continue;
       const description = String(x.description || '').slice(0, 300) || '(no description)';
+      const no = checkNumber(description);
+      const key = no && `${no}|${amount.toFixed(2)}`;
+      if (key && outstanding.has(key)) {
+        // Already in the books from the register: just mark it cleared.
+        await c.query('UPDATE transactions SET cleared_on = $3 WHERE book_id = $1 AND id = $2', [bookId, outstanding.get(key), date]);
+        outstanding.delete(key);
+        cleared++;
+        continue;
+      }
       const base = `${account.toLowerCase()}|${date}|${amount.toFixed(2)}|${normalize(description)}`;
       const n = (seen.get(base) || 0) + 1; // two identical coffees on one day are both real
       seen.set(base, n);
@@ -117,14 +137,14 @@ export function ledgerRoutes(pool, loadBook) {
       cols.date.push(date); cols.description.push(description); cols.amount.push(amount);
       cols.category.push(f.category); cols.source.push(f.source);
     }
-    if (!cols.id.length) return { added: 0, total: 0, ids: [] };
+    if (!cols.id.length) return { added: 0, total: 0, ids: [], cleared };
     const ins = await c.query(
       `INSERT INTO transactions (book_id, id, import_id, account, date, description, amount, category, source)
        SELECT $1, v.id, $2, $3, v.d, v.descr, v.amt, v.cat, v.src
        FROM unnest($4::text[], $5::date[], $6::text[], $7::numeric[], $8::text[], $9::text[]) AS v(id, d, descr, amt, cat, src)
        ON CONFLICT (book_id, id) DO NOTHING RETURNING id`,
       [bookId, importId, account, cols.id, cols.date, cols.description, cols.amount, cols.category, cols.source]);
-    return { added: ins.rowCount, total: cols.id.length, ids: ins.rows.map(x => x.id) };
+    return { added: ins.rowCount, total: cols.id.length, ids: ins.rows.map(x => x.id), cleared };
   }
 
   // Step 2: save checked rows. Duplicates (same account, date, amount, description) are skipped.
@@ -139,10 +159,10 @@ export function ledgerRoutes(pool, loadBook) {
         const { rows: [imp] } = await c.query('INSERT INTO imports (book_id, filename, account, uploaded_by) VALUES ($1, $2, $3, $4) RETURNING id',
           [bookId, String(f.name || 'statement').slice(0, 200), account, req.user.id]);
         const rows = (Array.isArray(f.rows) ? f.rows : []).map(x => ({ ...x, amount: f.flip ? -x.amount : x.amount }));
-        const { added, total } = await insertRows(c, bookId, imp.id, account, rows, rules, names);
-        if (added) await c.query('UPDATE imports SET added = $1, skipped = $2 WHERE id = $3', [added, total - added, imp.id]);
+        const { added, total, cleared } = await insertRows(c, bookId, imp.id, account, rows, rules, names);
+        if (added || cleared) await c.query('UPDATE imports SET added = $1, skipped = $2 WHERE id = $3', [added, total - added, imp.id]);
         else await c.query('DELETE FROM imports WHERE id = $1', [imp.id]);
-        out.push({ name: f.name, account, added, skipped: total - added, importId: added ? imp.id : null });
+        out.push({ name: f.name, account, added, skipped: total - added, cleared, importId: added ? imp.id : null });
       }
       return out;
     });
@@ -233,6 +253,12 @@ export function ledgerRoutes(pool, loadBook) {
     res.json({ ok: true, changed: await refile(req.book.id) });
   });
 
+  // What Ledger would file this as (used while typing a check's payee).
+  r.get(`${B}/suggest-category`, async (req, res) => {
+    const [rules, names] = await Promise.all([orderedRules(req.book.id), categoryNames(req.book.id)]);
+    res.json(fileIt(String(req.query.description || ''), Number(req.query.amount) || -1, rules, names));
+  });
+
   r.get(`${B}/suggest-rule`, (req, res) => res.json({ pattern: merchantKey(String(req.query.description || '')) }));
 
   // Categories and budgets: settings-level.
@@ -272,7 +298,7 @@ export function ledgerRoutes(pool, loadBook) {
   r.post(`${B}/ai/sort`, async (req, res) => {
     const bookId = req.book.id;
     if (!aiEnabled()) return res.status(400).json({ error: 'Claude is not set up on this server.' });
-    const todo = await all("SELECT id, description, amount FROM transactions WHERE book_id = $1 AND category = 'Uncategorized' AND source != 'manual'", [bookId]);
+    const todo = await all("SELECT id, description, amount FROM transactions WHERE book_id = $1 AND category = 'Uncategorized' AND source != 'manual' AND NOT voided", [bookId]);
     const byKey = new Map();
     for (const t of todo) {
       const k = merchantKey(t.description);

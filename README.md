@@ -46,6 +46,11 @@ npm start
 
 The files in `samples/` are fake statements to try it with.
 
+## Check register and Square
+
+- **Checks**: key in check number, date, payee, amount (and optionally category and memo). It is filed into a category right away, so reports and budgets include it. When an imported statement shows "CHECK 1042" for the same amount, the check is marked cleared instead of being counted again. If the statement came first, keying the check fills in the payee on that bank line.
+- **Square**: in *Business & people*, paste a Square production access token (developer.squareup.com → your app → Credentials → Production). Ledger brings in each day's sales (income), Square's fees (expense), refunds, and payouts to your bank (transfers), then syncs every few hours. Bank deposits from "Square Inc" are filed as transfers so sales aren't counted twice. The token is stored encrypted with a key derived from `LEDGER_SECRET` (or the database URL if that isn't set).
+
 ## Businesses, people and access
 
 - **Multiple businesses.** Use the switcher at the top to open a business or start a new one. Each has its own transactions, categories, invoices, receipts and people. Business books use Schedule C categories; personal ones use household budget categories.

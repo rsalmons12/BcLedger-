@@ -4,6 +4,7 @@ import * as reports from './reports.js';
 import * as budgets from './budgets.js';
 import * as documents from './documents.js';
 import * as settings from './settings.js';
+import * as checks from './checks.js';
 
 const short = n => n < 0 ? '−' + short(-n) : Math.abs(n) >= 1000 ? '$' + (n / 1000).toFixed(Math.abs(n) >= 10000 ? 0 : 1).replace(/\.0$/, '') + 'k' : '$' + Math.round(n);
 const prevMonth = k => { let [y, m] = k.split('-').map(Number); m--; if (!m) { m = 12; y--; } return `${y}-${String(m).padStart(2, '0')}`; };
@@ -379,13 +380,13 @@ $('#importdlg').addEventListener('close', async () => {
   pending = [];
   try {
     const r = await api(B('/import'), { json: { files } });
-    const added = r.summary.reduce((a, s) => a + s.added, 0), skipped = r.summary.reduce((a, s) => a + s.skipped, 0);
+    const added = r.summary.reduce((a, s) => a + s.added, 0), skipped = r.summary.reduce((a, s) => a + s.skipped, 0), cleared = r.summary.reduce((a, s) => a + (s.cleared || 0), 0);
     const lastMonth = files.flatMap(f => f.rows.map(x => x.date.slice(0, 7))).sort().pop();
     if (lastMonth && added) S.period = lastMonth;
     await load();
     const unc = S.data.transactions.filter(t => t.category === 'Uncategorized').length;
     const ids = r.summary.map(s => s.importId).filter(Boolean);
-    toast(`Imported ${added.toLocaleString()} transaction${added === 1 ? '' : 's'}${skipped ? `, skipped ${skipped} already here` : ''}.${unc ? ` ${unc} need a category.` : ''}`, [
+    toast(`Imported ${added.toLocaleString()} transaction${added === 1 ? '' : 's'}${skipped ? `, skipped ${skipped} already here` : ''}${cleared ? `, and marked ${cleared} check${cleared === 1 ? '' : 's'} from the register as cleared` : ''}.${unc ? ` ${unc} need a category.` : ''}`, [
       ...(unc && S.data.ai ? [{ label: 'Sort with Claude', run: () => $('#aisort').click() }] : []),
       ...(ids.length ? [{ label: 'Undo', run: async () => { for (const id of ids) await api(B('/imports/' + id), { method: 'DELETE' }); await load(); toast('Import undone.'); } }] : []),
     ], 15000);
@@ -442,7 +443,7 @@ $('#txform').onsubmit = async e => {
 $('#txamt').oninput = e => { if (Number(e.target.value) < 0) $('#txdir').value = 'out'; };
 
 // ---------- Businesses and sections ----------
-const VIEWS = { invoices, reports, budgets, documents, settings, admin: settings };
+const VIEWS = { checks, invoices, reports, budgets, documents, settings, admin: settings };
 
 function renderSwitcher() {
   const books = ctx.me.books;

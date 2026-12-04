@@ -32,7 +32,7 @@ export function reportsRoutes(pool, loadBook) {
   // Builds the P&L: income and expense categories by period, with totals and net.
   async function pnl(bookId, from, to, by) {
     // Don't show years of empty columns: trim the range to where there is data.
-    const { rows: [span] } = await pool.query('SELECT MIN(date)::text lo, MAX(date)::text hi FROM transactions WHERE book_id = $1', [bookId]);
+    const { rows: [span] } = await pool.query('SELECT MIN(date)::text lo, MAX(date)::text hi FROM transactions WHERE book_id = $1 AND NOT voided', [bookId]);
     if (span.lo && by !== 'total') {
       if (from < span.lo) from = span.lo.slice(0, 8) + '01';
       if (to > span.hi) to = span.hi;
@@ -41,7 +41,7 @@ export function reportsRoutes(pool, loadBook) {
     const { rows: cats } = await pool.query('SELECT name, kind, tax_line, sort FROM categories WHERE book_id = $1 ORDER BY sort, name', [bookId]);
     const { rows } = await pool.query(
       `SELECT date::text AS date, category, SUM(amount)::float AS total, COUNT(*)::int AS n FROM transactions
-       WHERE book_id = $1 AND date BETWEEN $2 AND $3 GROUP BY date, category`, [bookId, from, to]);
+       WHERE book_id = $1 AND date BETWEEN $2 AND $3 AND NOT voided GROUP BY date, category`, [bookId, from, to]);
     const periods = periodsBetween(from, to, by);
     const kindOf = Object.fromEntries(cats.map(c => [c.name, c.kind]));
     const acc = {};
@@ -67,7 +67,7 @@ export function reportsRoutes(pool, loadBook) {
       totals.net[k] = Math.round((totals.income[k] - totals.expenses[k]) * 100) / 100;
     }
     const { rows: [unc] } = await pool.query(
-      "SELECT COUNT(*)::int n FROM transactions WHERE book_id = $1 AND date BETWEEN $2 AND $3 AND category = 'Uncategorized'", [bookId, from, to]);
+      "SELECT COUNT(*)::int n FROM transactions WHERE book_id = $1 AND date BETWEEN $2 AND $3 AND category = 'Uncategorized' AND NOT voided", [bookId, from, to]);
     return { from, to, by, periods, income, expenses, totals, uncategorized: unc.n };
   }
 

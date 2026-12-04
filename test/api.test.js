@@ -215,3 +215,97 @@ test('delete a business', { skip }, async () => {
   assert.equal((await a(`/api/b/${S.book2}`, { method: 'DELETE', json: { confirm: 'Second Co' } })).status, 200);
   assert.equal((await a('/api/me')).data.books.length, 1);
 });
+
+test('check register talks to statements and reports', { skip }, async () => {
+  const a = S.a, B = `/api/b/${S.book}`;
+  // Written first, statement later: counted once, then cleared.
+  const c1 = await a(`${B}/checks`, { json: { check_no: '1042', date: '2026-02-03', payee: 'Ace Plumbing', amount: 380, category: 'Repairs & maintenance', memo: 'Leak in back room' } });
+  assert.equal(c1.status, 200);
+  assert.equal(c1.data.matched, false);
+  assert.equal((await a(`${B}/checks`, { json: { check_no: '1042', date: '2026-02-03', payee: 'Again', amount: 1 } })).status, 409, 'no duplicate numbers');
+  const pnl = async () => (await a(`${B}/reports/pnl?from=2026-02-01&to=2026-02-28&by=total`)).data;
+  const before = await pnl();
+  assert.equal(before.expenses.find(c => c.name === 'Repairs & maintenance').total, 380);
+
+  const csv = 'Date,Description,Amount\n2026-02-10,CHECK 1042,-380.00\n2026-02-11,CHECK #1043,-99.50\n';
+  const form = new FormData(); form.append('files', new Blob([csv]), 'Checking.csv');
+  const prev = await a(`${B}/preview`, { form });
+  const imp = await a(`${B}/import`, { json: { files: prev.data.files } });
+  assert.equal(imp.data.summary[0].cleared, 1);
+  assert.equal(imp.data.summary[0].added, 1, 'only the unknown check is added');
+  assert.equal((await pnl()).expenses.find(c => c.name === 'Repairs & maintenance').total, 380, 'not counted twice');
+
+  let reg = (await a(`${B}/checks`)).data;
+  assert.equal(reg.checks.find(c => c.check_no === '1042').cleared_on, '2026-02-10');
+  assert.deepEqual(reg.unentered.map(t => t.check_no).sort(), ['1043', '1049', '1050', '1051'], 'sample statement checks + 1043');
+  assert.equal(reg.nextNumber, '1052');
+
+  // Statement first, keyed in later: fills in the bank line.
+  const c2 = await a(`${B}/checks`, { json: { check_no: '1043', date: '2026-02-08', payee: 'Office Depot', amount: 99.5 } });
+  assert.equal(c2.data.matched, true);
+  assert.equal(c2.data.category, 'Office expense', 'filed by payee');
+  reg = (await a(`${B}/checks`)).data;
+  assert.equal(reg.unentered.length, 3);
+  assert.equal(reg.outstanding.count, 0);
+
+  // Void takes it out of totals
+  const c3 = await a(`${B}/checks`, { json: { check_no: '1044', date: '2026-02-12', payee: 'Ace Plumbing', amount: 50 } });
+  assert.equal(c3.data.category, 'Repairs & maintenance', 'learns nothing yet but keywords/rules apply');
+  await a(`${B}/checks/${c3.data.id}/void`, { json: {} });
+  assert.equal((await pnl()).expenses.find(c => c.name === 'Repairs & maintenance').total, 380);
+  assert.ok(!(await a(`${B}/data`)).data.transactions.some(t => t.id === c3.data.id));
+  assert.equal((await a(`${B}/checks/${c1.data.id}/void`, { json: {} })).status, 400, "can't void a cleared check");
+});
+
+test('Square sync', { skip }, async () => {
+  const http = await import('node:http');
+  let seenAuth = '';
+  const mock = http.createServer((req, res) => {
+    seenAuth = req.headers.authorization;
+    const u = new URL(req.url, 'http://x');
+    const send = o => { res.setHeader('Content-Type', 'application/json'); res.end(JSON.stringify(o)); };
+    if (req.headers.authorization !== 'Bearer good-token-123456789012345') { res.statusCode = 401; return send({ errors: [{ detail: 'bad' }] }); }
+    if (u.pathname === '/v2/locations') return send({ locations: [{ id: 'L1', name: 'Main', business_name: 'BC Shop', timezone: 'America/Chicago', status: 'ACTIVE' }] });
+    if (u.pathname === '/v2/payments') {
+      if (!u.searchParams.get('cursor')) return send({ cursor: 'p2', payments: [
+        { status: 'COMPLETED', location_id: 'L1', created_at: '2026-03-05T15:00:00Z', total_money: { amount: 10000 }, processing_fee: [{ amount_money: { amount: 290 } }] },
+        { status: 'FAILED', location_id: 'L1', created_at: '2026-03-05T16:00:00Z', total_money: { amount: 99999 } }] });
+      return send({ payments: [{ status: 'COMPLETED', location_id: 'L1', created_at: '2026-03-06T03:00:00Z', total_money: { amount: 2550 }, processing_fee: [{ amount_money: { amount: -104 } }] }] });
+    }
+    if (u.pathname === '/v2/refunds') return send({ refunds: [{ status: 'COMPLETED', location_id: 'L1', created_at: '2026-03-05T20:00:00Z', amount_money: { amount: 1000 } }] });
+    if (u.pathname === '/v2/payouts') return send({ payouts: [{ status: 'PAID', arrival_date: '2026-03-06', amount_money: { amount: 11156 } }] });
+    res.statusCode = 404; send({});
+  }).listen(0);
+  process.env.SQUARE_API_BASE = `http://127.0.0.1:${mock.address().port}`;
+  try {
+    const a = S.a, B = `/api/b/${S.book}`;
+    assert.equal((await a(`${B}/square`, { json: { token: 'wrong-token-123456789012345' } })).status, 400);
+    const con = await a(`${B}/square`, { json: { token: 'good-token-123456789012345', from: '2026-03-01' } });
+    assert.equal(con.status, 200, JSON.stringify(con.data));
+    assert.equal(con.data.account_name, 'BC Shop');
+    assert.equal(con.data.summary.sales, 125.5);
+    const tx = (await a(`${B}/data`)).data.transactions.filter(t => t.account === 'Square');
+    const on = (d, re) => tx.find(t => t.date === d && re.test(t.description));
+    // 03:00 UTC on the 6th is still the 5th in Chicago
+    assert.equal(on('2026-03-05', /sales/).amount, 125.5);
+    assert.equal(on('2026-03-05', /sales/).category, 'Sales');
+    assert.equal(on('2026-03-05', /fees/).amount, -3.94);
+    assert.equal(on('2026-03-05', /refunds/).amount, -10);
+    assert.equal(on('2026-03-06', /payout/).category, 'Transfers');
+    // Bank deposit from Square is a transfer, so sales aren't counted twice
+    const csv = 'Date,Description,Amount\n2026-03-06,SQUARE INC DES:SQ260306 ID:T3B,111.56\n';
+    const form = new FormData(); form.append('files', new Blob([csv]), 'Checking.csv');
+    const prev = await a(`${B}/preview`, { form });
+    await a(`${B}/import`, { json: { files: prev.data.files } });
+    assert.equal((await a(`${B}/data`)).data.transactions.find(t => /SQUARE INC/.test(t.description)).category, 'Transfers');
+    // Re-sync replaces, doesn't duplicate; token never comes back to the browser
+    await a(`${B}/square/sync`, { json: { from: '2026-03-01' } });
+    assert.equal((await a(`${B}/data`)).data.transactions.filter(t => t.account === 'Square').length, tx.length);
+    const st = (await a(`${B}/square`)).data;
+    assert.equal(st.connected, true);
+    assert.ok(!JSON.stringify(st).includes('good-token'));
+    const raw = (await pool.query('SELECT secret FROM integrations')).rows[0].secret;
+    assert.ok(!raw.includes('good-token'), 'stored encrypted');
+    assert.equal(seenAuth, 'Bearer good-token-123456789012345');
+  } finally { mock.close(); delete process.env.SQUARE_API_BASE; }
+});

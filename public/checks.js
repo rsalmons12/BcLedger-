@@ -1,0 +1,141 @@
+// Check register: write it down when you write the check.
+import { $, $$, esc, fmt, niceDate, api, toast, can, B, today, dialog, closeDialog, catOptions } from './lib.js';
+import * as documents from './documents.js';
+
+let root, opts, show_ = 'all';
+
+export async function show(el, o) {
+  root = el; opts = o;
+  const [reg, data] = await Promise.all([api(B('/checks')), opts.data() ? Promise.resolve(opts.data()) : api(B('/data'))]);
+  const cats = data.categories;
+  const list = reg.checks.filter(c => show_ === 'all' || (show_ === 'open' ? !c.cleared_on && !c.voided : show_ === 'cleared' ? c.cleared_on : c.voided));
+  const status = c => c.voided ? '<span class="state void">Void</span>' : c.cleared_on ? `<span class="state paid">Cleared</span><span class="meta">${niceDate(c.cleared_on)}</span>` : '<span class="state sent">Outstanding</span>';
+  el.innerHTML = `
+    <div class="viewhead"><h1>Checks</h1></div>
+    ${can('write') ? `<form class="panel checkform" id="ckform">
+      <div class="ph"><h2>Write a check</h2><span class="hint">Key it in when you write it. It counts in your reports right away, and clears itself when the bank statement shows it.</span></div>
+      <div class="ckgrid">
+        <label class="field">Check #<input id="ckno" required inputmode="numeric" value="${esc(reg.nextNumber)}" autocomplete="off"></label>
+        <label class="field">Date<input type="date" id="ckdate" required value="${today()}"></label>
+        <label class="field ckpayee">Pay to the order of<input id="ckpayee" required list="payees" autocomplete="off" placeholder="Who is it made out to?"></label>
+        <label class="field">Amount<input type="number" id="ckamt" required min="0.01" step="0.01" placeholder="0.00"></label>
+        <label class="field">Category<select id="ckcat">${catOptions(cats.filter(c => c.kind !== 'income'), '', 'Let Ledger pick')}</select><span class="hint" id="ckguess"></span></label>
+        <label class="field ckmemo">Memo<input id="ckmemo" placeholder="What it's for"></label>
+        <label class="field">Bank account<input id="ckacct" list="ckaccts" value="${esc(reg.accounts[0] || 'Checking')}"></label>
+      </div>
+      <datalist id="payees">${[...new Set(reg.checks.map(c => c.payee))].map(p => `<option value="${esc(p)}">`).join('')}</datalist>
+      <datalist id="ckaccts">${reg.accounts.map(a => `<option value="${esc(a)}">`).join('')}</datalist>
+      <p class="err" id="ckerr" role="alert"></p>
+      <div><button class="btn primary">Save check</button></div>
+    </form>` : ''}
+    <div class="kpis">
+      <div class="kpi out"><div class="l">Outstanding</div><div class="v">${fmt(reg.outstanding.total)}</div><span class="d">${reg.outstanding.count} check${reg.outstanding.count === 1 ? '' : 's'} not on a statement yet</span></div>
+      <div class="kpi"><div class="l">Written this year</div><div class="v">${fmt(0 - reg.checks.filter(c => !c.voided && c.date.startsWith(String(new Date().getFullYear()))).reduce((s, c) => s + c.amount, 0))}</div></div>
+      <div class="kpi"><div class="l">On statements, not keyed in</div><div class="v">${reg.unentered.length}</div><span class="d">${reg.unentered.length ? 'Add who they were to, below' : 'All accounted for'}</span></div>
+    </div>
+    ${reg.unentered.length ? `<div class="panel matchpanel"><div class="ph"><h2>Checks the bank paid that aren't in the register</h2><span class="hint">Fill in who each one was to and it's filed properly.</span></div>
+      <ul class="list">${reg.unentered.map(t => `<li><span><b>Check #${esc(t.check_no)}</b> · ${fmt(-t.amount)} · ${niceDate(t.date)}<span class="sub">${esc(t.account)} · now filed as ${esc(t.category)}</span></span>
+        ${can('write') ? `<button class="btn" data-fill="${esc(t.id)}">Fill in</button>` : ''}</li>`).join('')}</ul></div>` : ''}
+    <div class="toolbar"><select id="ckshow" aria-label="Show">
+      <option value="all">All checks</option><option value="open">Outstanding</option><option value="cleared">Cleared</option><option value="void">Void</option></select>
+      <a class="btn ghost" id="ckcsv" href="#">Download CSV</a></div>
+    <div class="scroll"><table class="tx checks">
+      <thead><tr><th>#</th><th>Date</th><th>Pay to</th><th>Category</th><th>Status</th><th class="num">Amount</th><th></th></tr></thead>
+      <tbody>${list.map(c => `<tr data-id="${esc(c.id)}" class="${c.voided ? 'voided' : ''}">
+        <td><b>${esc(c.check_no)}</b></td><td class="dt">${niceDate(c.date)}</td>
+        <td class="desc">${esc(c.payee)}${c.note ? `<span class="note">${esc(c.note)}</span>` : ''}<span class="meta">${esc(c.account)}${c.entered_by ? ' · keyed by ' + esc(c.entered_by) : ''}</span></td>
+        <td>${esc(c.category)}</td><td>${status(c)}</td><td class="num amt">${fmt(-c.amount)}</td>
+        <td class="acts">${can('write') && !c.voided ? `<button class="notebtn" data-edit>Edit</button><button class="notebtn" data-img>${c.files ? `${c.files} image${c.files === 1 ? '' : 's'}` : 'Attach image'}</button>${c.cleared_on ? '' : '<button class="notebtn danger" data-void>Void</button>'}` : ''}
+          ${can('write') && c.voided ? '<button class="notebtn" data-unvoid>Un-void</button>' : ''}</td></tr>`).join('')
+        || '<tr><td colspan="7" class="hint pad">No checks yet.</td></tr>'}</tbody></table></div>`;
+
+  $('#ckshow', el).value = show_;
+  $('#ckshow', el).onchange = e => { show_ = e.target.value; show(el, opts); };
+  $('#ckcsv', el).onclick = e => { e.preventDefault(); downloadCSV(reg.checks); };
+
+  const form = $('#ckform', el);
+  if (form) {
+    let t;
+    const guess = () => {
+      clearTimeout(t);
+      const p = $('#ckpayee', el).value.trim();
+      if (!p || $('#ckcat', el).value) { $('#ckguess', el).textContent = ''; return; }
+      t = setTimeout(async () => {
+        const g = await api(B(`/suggest-category?amount=-1&description=${encodeURIComponent(p)}`)).catch(() => null);
+        $('#ckguess', el).textContent = g && g.category !== 'Uncategorized' ? `Will be filed as ${g.category}` : 'Pick a category, or it goes to Uncategorized';
+      }, 250);
+    };
+    $('#ckpayee', el).oninput = guess;
+    $('#ckcat', el).onchange = guess;
+    form.onsubmit = async e => {
+      e.preventDefault();
+      const btn = $('button.primary', form); btn.disabled = true;
+      try {
+        const r = await api(B('/checks'), { json: checkBody(el) });
+        await opts.reload();
+        await show(el, opts);
+        toast(r.matched ? `Check saved and matched to the bank statement (cleared ${niceDate(r.cleared_on)}). Filed as ${r.category}.` : `Check saved and filed as ${r.category}.`);
+        $('#ckpayee', root)?.focus();
+      } catch (err) { $('#ckerr', el).textContent = err.message; btn.disabled = false; }
+    };
+  }
+
+  const byId = id => reg.checks.find(c => c.id === id);
+  $$('[data-edit]', el).forEach(b => b.onclick = () => edit(byId(b.closest('tr').dataset.id), cats));
+  $$('[data-img]', el).forEach(b => b.onclick = () => {
+    const c = byId(b.closest('tr').dataset.id);
+    const t = { id: c.id, date: c.date, description: c.description, amount: c.amount };
+    c.files ? documents.showForTransaction(t, () => show(el, opts)) : documents.pickFor(t, () => show(el, opts));
+  });
+  $$('[data-void]', el).forEach(b => b.onclick = async () => {
+    const c = byId(b.closest('tr').dataset.id);
+    if (!confirm(`Void check #${c.check_no} to ${c.payee}? It stays in the register but stops counting.`)) return;
+    try { await api(B(`/checks/${c.id}/void`), { json: {} }); await opts.reload(); await show(el, opts); toast(`Check #${c.check_no} voided.`); } catch (e) { toast(e.message); }
+  });
+  $$('[data-unvoid]', el).forEach(b => b.onclick = async () => {
+    await api(B(`/checks/${b.closest('tr').dataset.id}/void`), { json: { voided: false } }); await opts.reload(); await show(el, opts);
+  });
+  $$('[data-fill]', el).forEach(b => b.onclick = () => {
+    const t = reg.unentered.find(x => x.id === b.dataset.fill);
+    if (!form) return;
+    $('#ckno', el).value = t.check_no; $('#ckdate', el).value = t.date; $('#ckamt', el).value = (-t.amount).toFixed(2); $('#ckacct', el).value = t.account;
+    $('#ckpayee', el).value = ''; $('#ckpayee', el).focus();
+    form.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  });
+}
+
+const checkBody = (el, p = '') => ({
+  check_no: $(`#${p}ckno`, el).value, date: $(`#${p}ckdate`, el).value, payee: $(`#${p}ckpayee`, el).value, amount: Number($(`#${p}ckamt`, el).value),
+  category: $(`#${p}ckcat`, el).value, memo: $(`#${p}ckmemo`, el).value, account: $(`#${p}ckacct`, el).value,
+});
+
+function edit(c, cats) {
+  const el = dialog(`<h2>Check #${esc(c.check_no)}</h2>
+    ${c.cleared_on ? `<p class="hint">The bank paid this on ${niceDate(c.cleared_on)}, so the amount and date come from the statement.</p>` : ''}
+    <form class="dlgform" id="eckform"><div class="grid2">
+      <label class="field">Check #<input id="eckno" required value="${esc(c.check_no)}"></label>
+      <label class="field">Date<input type="date" id="eckdate" required value="${esc(c.date)}" ${c.cleared_on ? 'disabled' : ''}></label></div>
+      <label class="field">Pay to the order of<input id="eckpayee" required value="${esc(c.payee)}"></label>
+      <div class="grid2"><label class="field">Amount<input type="number" step="0.01" id="eckamt" required value="${(-c.amount).toFixed(2)}" ${c.cleared_on ? 'disabled' : ''}></label>
+      <label class="field">Category<select id="eckcat">${catOptions(cats, c.category)}</select></label></div>
+      <label class="field">Memo<input id="eckmemo" value="${esc(c.note)}"></label>
+      <label class="field">Bank account<input id="eckacct" value="${esc(c.account)}"></label>
+      <p class="err" id="eckerr" role="alert"></p>
+      <div class="dlgfoot"><button type="button" class="btn ghost" data-close>Cancel</button><button class="btn primary">Save</button></div></form>`);
+  $('#eckform', el).onsubmit = async e => {
+    e.preventDefault();
+    try { await api(B(`/checks/${c.id}`), { method: 'PATCH', json: checkBody(el, 'e') }); closeDialog(); await opts.reload(); await show(root, opts); toast('Check updated.'); }
+    catch (err) { $('#eckerr', el).textContent = err.message; }
+  };
+}
+
+function downloadCSV(checks) {
+  const q = v => { let s = String(v ?? ''); if (/^[=+\-@]/.test(s) && !/^-?\d/.test(s)) s = "'" + s; return /[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s; };
+  const rows = [['Check #', 'Date', 'Pay to', 'Amount', 'Category', 'Memo', 'Account', 'Status', 'Cleared'],
+    ...checks.map(c => [c.check_no, c.date, c.payee, (-c.amount).toFixed(2), c.category, c.note, c.account, c.voided ? 'Void' : c.cleared_on ? 'Cleared' : 'Outstanding', c.cleared_on || ''])];
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob([rows.map(r => r.map(q).join(',')).join('\n')], { type: 'text/csv' }));
+  a.download = 'check-register.csv';
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+}
