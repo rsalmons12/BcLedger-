@@ -1,0 +1,121 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ledger</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%23ff4a1c'/%3E%3Crect x='7' y='17' width='4' height='8' fill='%23111'/%3E%3Crect x='14' y='11' width='4' height='14' fill='%23111'/%3E%3Crect x='21' y='6' width='4' height='19' fill='%23111'/%3E%3C/svg%3E">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Instrument+Sans:wght@400;500;600;700&family=Sofia+Sans+Condensed:wght@700;800&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="styles.css">
+</head>
+<body>
+<header class="top band">
+  <a class="mark" href="/" aria-label="Ledger home"><span class="glyph" aria-hidden="true"><i></i><i></i><i></i></span>Ledger</a>
+  <div class="topctl">
+    <label class="sr" for="period">Period</label>
+    <select id="period"></select>
+    <a class="btn ghost" id="export" href="/api/export.csv">Export CSV</a>
+  </div>
+</header>
+
+<section class="drop band" id="dropband">
+  <label class="dropzone" id="dropzone" for="file">
+    <input type="file" id="file" multiple accept=".csv,.tsv,.txt,.ofx,.qfx,.qbo,.pdf">
+    <span class="dz-big">Drop statements here</span>
+    <span class="dz-small">CSV, OFX, QFX, QBO or PDF from any bank or card. Or <u>choose files</u>. Duplicates are skipped, so overlapping statements are fine.</span>
+  </label>
+  <div class="dropside" id="dropside"></div>
+</section>
+
+<main id="main" hidden>
+  <section class="band summary">
+    <h1 id="headline"></h1>
+    <div class="kpis" id="kpis"></div>
+  </section>
+
+  <section class="band charts">
+    <div class="panel">
+      <div class="ph"><h2>Where it went</h2><span class="hint" id="bucketHint"></span></div>
+      <div id="buckets" class="buckets"></div>
+    </div>
+    <div class="panel">
+      <div class="ph"><h2>Month by month</h2><span class="legend"><i class="sw out"></i>Out <i class="sw in"></i>In</span></div>
+      <div class="fig" id="fig"><svg id="chart" role="img" aria-label="Money in and out by month"></svg></div>
+    </div>
+  </section>
+
+  <section class="band txsec" id="txsec">
+    <div class="ph"><h2>Transactions</h2><span class="hint" id="txcount"></span></div>
+    <div class="toolbar">
+      <input type="search" id="q" placeholder="Search descriptions, notes, amounts" aria-label="Search">
+      <select id="fcat" aria-label="Category filter"></select>
+      <select id="facct" aria-label="Account filter"></select>
+      <button class="btn" id="aisort" hidden>Sort the rest with Claude</button>
+    </div>
+    <div class="bulk" id="bulk" hidden>
+      <span id="bulkn"></span>
+      <select id="bulkcat" aria-label="Move selected to category"></select>
+      <button class="btn" id="bulkmove">Move</button>
+      <button class="btn ghost danger" id="bulkdel">Delete</button>
+      <button class="btn ghost" id="bulkclear">Clear selection</button>
+    </div>
+    <div class="scroll">
+      <table class="tx stack" id="tx">
+        <thead><tr><th class="ck"><input type="checkbox" id="ckall" aria-label="Select all shown"></th><th>Date</th><th>Description</th><th>Category</th><th class="num">Amount</th></tr></thead>
+        <tbody></tbody>
+      </table>
+    </div>
+    <button class="btn ghost more" id="more" hidden>Show more</button>
+  </section>
+
+  <section class="band admin">
+    <div class="panel">
+      <div class="ph"><h2>Statements</h2></div>
+      <ul class="list" id="imports"></ul>
+    </div>
+    <div class="panel">
+      <div class="ph"><h2>Rules</h2><span class="hint">Your rules win over the built-in ones.</span></div>
+      <form class="addrow" id="ruleform">
+        <input id="rulepat" placeholder="Description contains…" aria-label="Description contains">
+        <select id="rulecat" aria-label="Category"></select>
+        <button class="btn">Add</button>
+      </form>
+      <ul class="list" id="rules"></ul>
+    </div>
+    <div class="panel">
+      <div class="ph"><h2>Categories</h2></div>
+      <form class="addrow" id="catform">
+        <input id="catname" placeholder="New category" aria-label="New category name">
+        <select id="catkind" aria-label="Kind"><option value="spend">Spending</option><option value="income">Income</option><option value="transfer">Transfer</option></select>
+        <button class="btn">Add</button>
+      </form>
+      <div class="chips" id="cats"></div>
+    </div>
+  </section>
+</main>
+
+<section class="band empty" id="empty" hidden>
+  <h1>Your books are empty</h1>
+  <p>Download a statement from your bank's website (CSV is the most reliable, look for "Download transactions" or "Export"), then drop it above. Every line is filed into a category: groceries, dining, rent, subscriptions and so on. Change any one and Ledger offers to remember it for next time.</p>
+</section>
+
+<div class="overlay" id="overlay" hidden><div>Drop to read statements</div></div>
+
+<dialog id="importdlg">
+  <form method="dialog" class="dlg">
+    <h2 id="dlgtitle">Check before importing</h2>
+    <p class="hint">Money out should be negative. If a card statement shows purchases as positive, tick the flip box.</p>
+    <div id="dlgfiles"></div>
+    <div class="dlgfoot">
+      <button class="btn ghost" value="cancel">Cancel</button>
+      <button class="btn primary" id="dlgok" value="ok">Import</button>
+    </div>
+  </form>
+</dialog>
+
+<div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
+<script src="app.js"></script>
+</body>
+</html>

@@ -1,0 +1,416 @@
+{
+const $ = s => document.querySelector(s);
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const money = new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD' });
+const money0 = new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD', maximumFractionDigits: 0 });
+const fmt = n => money.format(n);
+const fmt0 = n => money0.format(n);
+const short = n => Math.abs(n) >= 1000 ? '$' + (n / 1000).toFixed(Math.abs(n) >= 10000 ? 0 : 1).replace(/\.0$/, '') + 'k' : '$' + Math.round(n);
+const MONTHS = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
+const monthName = (k, s) => { const [y, m] = k.split('-'); return (s ? MONTHS[+m - 1].slice(0, 3) : MONTHS[+m - 1]) + ' ' + y; };
+const prevMonth = k => { let [y, m] = k.split('-').map(Number); m--; if (!m) { m = 12; y--; } return `${y}-${String(m).padStart(2, '0')}`; };
+const SRC = { rule: 'your rule', claude: 'Claude', manual: '' , auto: '' };
+
+const S = { data: null, period: '', q: '', cat: '', acct: '', sel: new Set(), lim: 200, kinds: {} };
+
+async function api(url, opts = {}) {
+  const init = { ...opts };
+  if (opts.json !== undefined) { init.method = init.method || 'POST'; init.headers = { 'Content-Type': 'application/json' }; init.body = JSON.stringify(opts.json); }
+  const res = await fetch(url, init);
+  const body = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(body.error || `Request failed (${res.status})`);
+  return body;
+}
+
+let toastTimer;
+function toast(msg, actions = [], ms = 9000) {
+  const t = $('#toast');
+  t.innerHTML = `<span>${esc(msg)}</span>` + actions.map((a, i) => `<button data-i="${i}">${esc(a.label)}</button>`).join('');
+  t.hidden = false;
+  t.querySelectorAll('button').forEach(b => b.onclick = async () => { t.hidden = true; try { await actions[+b.dataset.i].run(); } catch (e) { toast(e.message); } });
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => { t.hidden = true; }, ms);
+}
+
+async function load() {
+  S.data = await api('/api/data');
+  S.kinds = Object.fromEntries(S.data.categories.map(c => [c.name, c.kind]));
+  const months = monthsList();
+  if (!S.period || (S.period !== 'all' && !months.includes(S.period) && !S.period.match(/^\d{4}$/))) S.period = months[0] || 'all';
+  render();
+}
+
+const monthsList = () => [...new Set(S.data.transactions.map(t => t.date.slice(0, 7)))].sort().reverse();
+const inPeriod = (t, p = S.period) => p === 'all' || t.date.startsWith(p);
+
+function totals(p) {
+  let inc = 0, out = 0;
+  for (const t of S.data.transactions) {
+    if (!inPeriod(t, p)) continue;
+    const k = S.kinds[t.category] || 'spend';
+    if (k === 'income') inc += t.amount;
+    else if (k === 'spend') out -= t.amount;
+  }
+  return { inc, out, net: inc - out };
+}
+
+function render() {
+  const has = S.data.transactions.length > 0;
+  $('#main').hidden = !has;
+  $('#empty').hidden = has;
+  $('#export').hidden = !has;
+  $('#period').hidden = !has;
+  renderPeriod(); renderDropSide();
+  if (!has) return;
+  renderSummary(); renderBuckets(); drawChart(); renderFilters(); renderTable(); renderAdmin();
+}
+
+function renderPeriod() {
+  const months = monthsList();
+  const years = [...new Set(months.map(m => m.slice(0, 4)))];
+  $('#period').innerHTML = `<option value="all">All time</option>` +
+    years.map(y => `<option value="${y}">${y}, full year</option>`).join('') +
+    months.map(m => `<option value="${m}">${monthName(m)}</option>`).join('');
+  $('#period').value = S.period;
+}
+
+function renderDropSide() {
+  const d = S.data;
+  if (S.busy) { $('#dropside').innerHTML = `<div class="busy"><span class="spin"></span>${esc(S.busy)}</div>`; return; }
+  const unc = d.transactions.filter(t => t.category === 'Uncategorized').length;
+  const accts = new Set(d.transactions.map(t => t.account)).size;
+  $('#dropside').innerHTML = d.transactions.length
+    ? `<b>${d.transactions.length.toLocaleString()} transactions across ${accts} account${accts === 1 ? '' : 's'}</b>
+       <span>${unc ? `${unc} still need a category.` : 'Everything is filed.'} ${d.ai ? 'PDFs are read by Claude.' : 'PDFs are read from their text.'}</span>`
+    : `<b>Nothing imported yet</b><span>${d.ai ? 'Claude is connected: PDFs are read directly, and leftovers can be sorted for you.' : 'Works offline. Connect Claude to read PDFs better and sort leftovers (see the README).'}</span>`;
+}
+
+function periodLabel(p = S.period) { return p === 'all' ? 'All time' : p.length === 4 ? p : monthName(p); }
+
+function renderSummary() {
+  const cur = totals(S.period);
+  const isMonth = /^\d{4}-\d{2}$/.test(S.period);
+  const prev = isMonth ? totals(prevMonth(S.period)) : null;
+  const hasPrev = prev && S.data.transactions.some(t => t.date.startsWith(prevMonth(S.period)));
+  const unc = S.data.transactions.filter(t => inPeriod(t) && t.category === 'Uncategorized').length;
+  const verb = cur.net >= 0 ? `kept ${fmt0(cur.net)}` : `overspent by ${fmt0(-cur.net)}`;
+  $('#headline').textContent = `${periodLabel()}: ${fmt0(cur.out)} out, ${fmt0(cur.inc)} in, ${verb}`;
+  const delta = (a, b, upIsBad) => {
+    if (!hasPrev || !b) return `<span class="d">${isMonth ? 'No earlier month to compare' : ' '}</span>`;
+    const pct = Math.round(((a - b) / Math.abs(b)) * 100);
+    const cls = pct === 0 ? '' : (pct > 0) === upIsBad ? 'up' : 'down';
+    return `<span class="d ${cls}">${pct > 0 ? '+' : ''}${pct}% vs ${monthName(prevMonth(S.period), true)}</span>`;
+  };
+  const savings = cur.inc > 0 ? Math.round((cur.net / cur.inc) * 100) : null;
+  $('#kpis').innerHTML = `
+    <div class="kpi out"><div class="l">Spent</div><div class="v">${fmt0(cur.out)}</div>${delta(cur.out, prev?.out, true)}</div>
+    <div class="kpi"><div class="l">Earned</div><div class="v">${fmt0(cur.inc)}</div>${delta(cur.inc, prev?.inc, false)}</div>
+    <div class="kpi"><div class="l">Net</div><div class="v">${cur.net < 0 ? '−' : ''}${fmt0(Math.abs(cur.net))}</div><span class="d">${savings !== null ? `${savings}% of income kept` : ' '}</span></div>
+    <div class="kpi"><div class="l">Need a category</div><div class="v">${unc}</div>${unc ? `<button id="showunc">Show them</button>` : '<span class="d">All filed</span>'}</div>`;
+  const b = $('#showunc');
+  if (b) b.onclick = () => { S.cat = 'Uncategorized'; S.lim = 200; renderFilters(); renderTable(); renderBuckets(); $('#txsec').scrollIntoView({ behavior: 'smooth' }); };
+}
+
+function renderBuckets() {
+  const sums = {};
+  for (const t of S.data.transactions) {
+    if (!inPeriod(t) || (S.kinds[t.category] || 'spend') !== 'spend') continue;
+    sums[t.category] = (sums[t.category] || 0) - t.amount;
+  }
+  const rows = Object.entries(sums).filter(([, v]) => v > 0.005).sort((a, b) => b[1] - a[1]);
+  const total = rows.reduce((a, [, v]) => a + v, 0);
+  const max = rows[0]?.[1] || 1;
+  $('#bucketHint').textContent = rows.length ? 'Click a bucket to see its transactions' : '';
+  $('#buckets').innerHTML = rows.length ? rows.map(([c, v]) =>
+    `<button class="brow${S.cat === c ? ' on' : ''}" data-c="${esc(c)}"><span class="n">${esc(c)}</span><span class="bar" style="width:${(v / max * 100).toFixed(1)}%"></span><span class="a">${fmt0(v)}<small>${Math.round(v / total * 100)}%</small></span></button>`).join('')
+    : '<p class="hint">No spending in this period.</p>';
+  $('#buckets').querySelectorAll('.brow').forEach(b => b.onclick = () => {
+    S.cat = S.cat === b.dataset.c ? '' : b.dataset.c; S.lim = 200;
+    renderBuckets(); renderFilters(); renderTable();
+    if (S.cat) $('#txsec').scrollIntoView({ behavior: 'smooth' });
+  });
+}
+
+function drawChart() {
+  const svg = $('#chart');
+  const W = svg.clientWidth, H = svg.clientHeight;
+  if (!W || !H) return;
+  const all = monthsList().slice().reverse();
+  const end = /^\d{4}-\d{2}$/.test(S.period) ? all.indexOf(S.period) : all.length - 1;
+  const months = all.slice(Math.max(0, end - 11), end + 1);
+  const data = months.map(m => ({ m, ...totals(m) }));
+  const max = Math.max(1, ...data.map(d => Math.max(d.out, d.inc)));
+  const step = 10 ** Math.floor(Math.log10(max));
+  const top = Math.ceil(max / step / 2) * step * 2 || 1;
+  const L = 48, R = 8, T = 22, B = 26, ph = H - T - B, pw = W - L - R;
+  const y = v => T + ph - (v / top) * ph;
+  const gw = pw / Math.max(1, data.length), bw = Math.max(3, Math.min(26, gw * 0.32));
+  let s = '';
+  for (const v of [0, top / 2, top]) s += `<line x1="${L}" x2="${W - R}" y1="${y(v)}" y2="${y(v)}" stroke="var(--line)"/><text x="${L - 8}" y="${y(v) + 4}" text-anchor="end">${short(v)}</text>`;
+  data.forEach((d, i) => {
+    const cx = L + gw * i + gw / 2;
+    const sel = d.m === S.period;
+    if (sel) s += `<rect x="${cx - gw / 2 + 2}" y="${T - 18}" width="${gw - 4}" height="${ph + 18}" fill="var(--redsoft)" rx="4"/>`;
+    s += `<rect x="${cx - bw - 1}" y="${y(Math.max(0, d.out))}" width="${bw}" height="${Math.max(0, y(0) - y(Math.max(0, d.out)))}" fill="var(--red)"/>`;
+    s += `<rect x="${cx + 1}" y="${y(Math.max(0, d.inc))}" width="${bw}" height="${Math.max(0, y(0) - y(Math.max(0, d.inc)))}" fill="var(--ink)"/>`;
+    const showLabel = W >= 520 || i % 2 === (data.length - 1) % 2;
+    if (showLabel) s += `<text x="${cx}" y="${H - 6}" text-anchor="middle" ${sel ? 'style="fill:var(--ink);font-weight:700"' : ''}>${monthName(d.m, true).slice(0, 3)}${d.m.endsWith('-01') || i === 0 ? ' ’' + d.m.slice(2, 4) : ''}</text>`;
+    if (sel) s += `<text x="${cx}" y="${T - 6}" text-anchor="middle" style="fill:var(--ink);font-weight:700">${short(d.net)} net</text>`;
+    s += `<rect class="mhit" data-m="${d.m}" x="${cx - gw / 2}" y="${T}" width="${gw}" height="${ph + B}" fill="transparent"><title>${monthName(d.m)}: ${fmt0(d.out)} out, ${fmt0(d.inc)} in</title></rect>`;
+  });
+  svg.innerHTML = s;
+  svg.querySelectorAll('.mhit').forEach(r => r.onclick = () => { S.period = r.dataset.m; S.lim = 200; render(); });
+}
+const chartObserver = new ResizeObserver(() => { if (S.data?.transactions.length) drawChart(); });
+chartObserver.observe($('#fig'));
+
+function catOptions(selected, withAll) {
+  return (withAll ? `<option value="">${withAll}</option>` : '') + S.data.categories.map(c => `<option${c.name === selected ? ' selected' : ''}>${esc(c.name)}</option>`).join('');
+}
+
+function renderFilters() {
+  $('#fcat').innerHTML = catOptions(S.cat, 'All categories');
+  const accts = [...new Set(S.data.transactions.map(t => t.account))].sort();
+  $('#facct').innerHTML = `<option value="">All accounts</option>` + accts.map(a => `<option${a === S.acct ? ' selected' : ''}>${esc(a)}</option>`).join('');
+  $('#facct').hidden = accts.length < 2;
+  const unc = S.data.transactions.filter(t => t.category === 'Uncategorized' && t.source !== 'manual').length;
+  $('#aisort').hidden = !(S.data.ai && unc);
+  $('#aisort').textContent = `Sort ${unc} uncategorized with Claude`;
+  $('#bulkcat').innerHTML = catOptions('');
+}
+
+function filtered() {
+  const q = S.q.trim().toLowerCase();
+  return S.data.transactions.filter(t => inPeriod(t) && (!S.cat || t.category === S.cat) && (!S.acct || t.account === S.acct) &&
+    (!q || t.description.toLowerCase().includes(q) || t.note.toLowerCase().includes(q) || Math.abs(t.amount).toFixed(2).includes(q)));
+}
+
+function renderTable() {
+  const rows = filtered();
+  const shown = rows.slice(0, S.lim);
+  const sum = rows.reduce((a, t) => a + t.amount, 0);
+  $('#txcount').textContent = `${rows.length.toLocaleString()} shown, totalling ${fmt(sum)}${S.cat ? ` in ${S.cat}` : ''}`;
+  const dfmt = d => { const [y, m, dd] = d.split('-'); return `${MONTHS[+m - 1].slice(0, 3)} ${+dd}${S.period === 'all' || S.period.length === 4 ? ', ' + y : ''}`; };
+  $('#tx tbody').innerHTML = shown.map(t => `<tr data-id="${esc(t.id)}">
+    <td class="ck"><input type="checkbox" class="rowck" ${S.sel.has(t.id) ? 'checked' : ''} aria-label="Select"></td>
+    <td class="dt">${dfmt(t.date)}</td>
+    <td class="desc">${esc(t.description)}<span class="meta">${esc(t.account)}<button class="notebtn">${t.note ? 'edit note' : 'add note'}</button></span>${t.note ? `<span class="note">${esc(t.note)}</span>` : ''}</td>
+    <td class="cat"><select class="catsel${t.category === 'Uncategorized' ? ' unc' : ''}" aria-label="Category">${catOptions(t.category)}</select>${SRC[t.source] ? `<span class="src">by ${SRC[t.source]}</span>` : ''}</td>
+    <td class="num amt${t.amount > 0 ? ' pos' : ''}">${t.amount > 0 ? '+' : ''}${fmt(t.amount)}</td></tr>`).join('')
+    || `<tr><td colspan="5" class="hint" style="padding:20px 8px">Nothing matches. Try another period or clear the filters.</td></tr>`;
+  $('#more').hidden = rows.length <= S.lim;
+  $('#more').textContent = `Show more (${(rows.length - S.lim).toLocaleString()} left)`;
+  $('#ckall').checked = shown.length > 0 && shown.every(t => S.sel.has(t.id));
+  renderBulk();
+}
+
+function renderBulk() {
+  $('#bulk').hidden = !S.sel.size;
+  $('#bulkn').textContent = `${S.sel.size} selected`;
+}
+
+const byId = id => S.data.transactions.find(t => t.id === id);
+const snapshot = ids => ids.map(byId).filter(Boolean).map(t => ({ ...t }));
+const undoRestore = rows => ({ label: 'Undo', run: async () => { await api('/api/transactions/restore', { json: { rows } }); await load(); toast('Undone.'); } });
+
+$('#tx').addEventListener('change', async e => {
+  const tr = e.target.closest('tr[data-id]');
+  if (!tr) return;
+  const id = tr.dataset.id;
+  if (e.target.classList.contains('rowck')) {
+    e.target.checked ? S.sel.add(id) : S.sel.delete(id);
+    renderBulk(); return;
+  }
+  if (e.target.classList.contains('catsel')) {
+    const cat = e.target.value, before = snapshot([id]), t = byId(id);
+    try {
+      await api(`/api/transactions/${encodeURIComponent(id)}`, { method: 'PATCH', json: { category: cat } });
+      const { pattern } = await api('/api/suggest-rule?description=' + encodeURIComponent(t.description));
+      await load();
+      const similar = S.data.transactions.filter(x => x.id !== id && x.source !== 'manual' && x.category !== cat && x.description.toLowerCase().replace(/[^a-z0-9&]+/g, ' ').includes(pattern)).length;
+      toast(`Filed as ${cat}.${pattern ? ` Always file “${pattern}” as ${cat}?${similar ? ` (${similar} more like it)` : ''}` : ''}`, [
+        ...(pattern && pattern.length >= 2 ? [{ label: 'Make rule', run: async () => { const r = await api('/api/rules', { json: { pattern, category: cat } }); await load(); toast(`Rule added. ${r.changed} transaction${r.changed === 1 ? '' : 's'} re-filed.`); } }] : []),
+        undoRestore(before),
+      ], 12000);
+    } catch (err) { toast(err.message); }
+  }
+});
+
+$('#tx').addEventListener('click', async e => {
+  if (!e.target.classList.contains('notebtn')) return;
+  const tr = e.target.closest('tr[data-id]'), t = byId(tr.dataset.id);
+  const td = tr.querySelector('.desc');
+  td.querySelector('.note')?.remove();
+  const inp = document.createElement('input');
+  inp.value = t.note; inp.placeholder = 'Note, then Enter'; inp.setAttribute('aria-label', 'Note');
+  inp.style.cssText = 'display:block;width:100%;margin-top:6px;min-height:36px';
+  td.appendChild(inp); inp.focus();
+  const save = async () => { inp.onblur = null; if (inp.value !== t.note) await api(`/api/transactions/${encodeURIComponent(t.id)}`, { method: 'PATCH', json: { note: inp.value } }); await load(); };
+  inp.onkeydown = ev => { if (ev.key === 'Enter') save(); if (ev.key === 'Escape') { inp.onblur = null; renderTable(); } };
+  inp.onblur = save;
+});
+
+$('#ckall').onchange = e => {
+  filtered().slice(0, S.lim).forEach(t => e.target.checked ? S.sel.add(t.id) : S.sel.delete(t.id));
+  renderTable();
+};
+$('#bulkclear').onclick = () => { S.sel.clear(); renderTable(); };
+$('#bulkmove').onclick = async () => {
+  const ids = [...S.sel], cat = $('#bulkcat').value, before = snapshot(ids);
+  await api('/api/transactions/bulk', { json: { ids, category: cat } });
+  S.sel.clear(); await load();
+  toast(`Moved ${ids.length} to ${cat}.`, [undoRestore(before)]);
+};
+$('#bulkdel').onclick = async () => {
+  const ids = [...S.sel], before = snapshot(ids);
+  await api('/api/transactions/bulk', { json: { ids, remove: true } });
+  S.sel.clear(); await load();
+  toast(`Deleted ${ids.length} transaction${ids.length === 1 ? '' : 's'}.`, [undoRestore(before)]);
+};
+
+$('#period').onchange = e => { S.period = e.target.value; S.lim = 200; render(); };
+$('#q').oninput = e => { S.q = e.target.value; S.lim = 200; renderTable(); };
+$('#fcat').onchange = e => { S.cat = e.target.value; S.lim = 200; renderBuckets(); renderTable(); };
+$('#facct').onchange = e => { S.acct = e.target.value; S.lim = 200; renderTable(); };
+$('#more').onclick = () => { S.lim += 300; renderTable(); };
+
+$('#aisort').onclick = async () => {
+  const b = $('#aisort');
+  b.disabled = true; b.textContent = 'Claude is sorting…';
+  try {
+    const r = await api('/api/ai/sort', { method: 'POST' });
+    await load();
+    toast(`Claude filed ${r.sorted} transaction${r.sorted === 1 ? '' : 's'} and saved ${r.rules} rule${r.rules === 1 ? '' : 's'} for next time. You can change any of them.`);
+  } catch (e) { toast(e.message); renderFilters(); }
+  finally { b.disabled = false; }
+};
+
+function renderAdmin() {
+  const d = S.data;
+  $('#imports').innerHTML = d.imports.map(i => `<li><span><b>${esc(i.account)}</b><span class="sub">${esc(i.filename)} · ${i.remaining} transaction${i.remaining === 1 ? '' : 's'}${i.first ? ` · ${esc(i.first)} to ${esc(i.last)}` : ''}${i.skipped ? ` · ${i.skipped} duplicate${i.skipped === 1 ? '' : 's'} skipped` : ''}</span></span><button class="x" data-imp="${i.id}">Remove</button></li>`).join('')
+    || '<li class="hint">No statements yet.</li>';
+  $('#rulecat').innerHTML = catOptions('Dining');
+  $('#rules').innerHTML = d.rules.map(r => `<li><span><span class="pat">“${esc(r.pattern)}”</span> → ${esc(r.category)}<span class="sub">${r.origin === 'claude' ? 'Suggested by Claude' : 'Your rule'}</span></span><button class="x" data-rule="${r.id}">Delete</button></li>`).join('')
+    || '<li class="hint">No rules yet. Change a transaction\'s category and Ledger offers to make one.</li>';
+  const fixed = ['Uncategorized', 'Income', 'Transfers'];
+  const kindLabel = { spend: '', income: 'income', transfer: 'not counted' };
+  $('#cats').innerHTML = d.categories.map(c => `<span class="chip">${esc(c.name)}${kindLabel[c.kind] ? ` <small>${kindLabel[c.kind]}</small>` : ''}${fixed.includes(c.name) ? '' : `<button data-cat="${esc(c.name)}" aria-label="Delete ${esc(c.name)}">×</button>`}</span>`).join('');
+}
+
+$('#imports').onclick = async e => {
+  const id = e.target.dataset?.imp;
+  if (!id) return;
+  const imp = S.data.imports.find(i => String(i.id) === id);
+  const before = S.data.transactions.filter(t => String(t.import_id) === id).map(t => ({ ...t, import_id: null }));
+  await api('/api/imports/' + id, { method: 'DELETE' });
+  await load();
+  toast(`Removed ${imp.filename} and its ${before.length} transactions.`, [undoRestore(before)]);
+};
+$('#rules').onclick = async e => {
+  const id = e.target.dataset?.rule;
+  if (!id) return;
+  const r = await api('/api/rules/' + id, { method: 'DELETE' });
+  await load();
+  toast(`Rule deleted. ${r.changed} transaction${r.changed === 1 ? '' : 's'} re-filed.`);
+};
+$('#cats').onclick = async e => {
+  const name = e.target.dataset?.cat;
+  if (!name) return;
+  const n = S.data.transactions.filter(t => t.category === name).length;
+  if (n && !e.target.dataset.armed) { e.target.dataset.armed = 1; e.target.textContent = `delete (${n} move to Uncategorized)?`; return; }
+  await api('/api/categories/' + encodeURIComponent(name), { method: 'DELETE' });
+  if (S.cat === name) S.cat = '';
+  await load();
+  toast(`Deleted ${name}.`);
+};
+$('#ruleform').onsubmit = async e => {
+  e.preventDefault();
+  try {
+    const r = await api('/api/rules', { json: { pattern: $('#rulepat').value, category: $('#rulecat').value } });
+    $('#rulepat').value = '';
+    await load();
+    toast(`Rule added. ${r.changed} transaction${r.changed === 1 ? '' : 's'} re-filed.`);
+  } catch (err) { toast(err.message); }
+};
+$('#catform').onsubmit = async e => {
+  e.preventDefault();
+  try {
+    await api('/api/categories', { json: { name: $('#catname').value, kind: $('#catkind').value } });
+    $('#catname').value = '';
+    await load();
+  } catch (err) { toast(err.message); }
+};
+
+// ---------- Import ----------
+let pending = [];
+async function readFiles(files) {
+  if (!files.length) return;
+  const fd = new FormData();
+  [...files].forEach(f => fd.append('files', f));
+  const hasPdf = [...files].some(f => /\.pdf$/i.test(f.name));
+  S.busy = `Reading ${files.length} file${files.length === 1 ? '' : 's'}${hasPdf && S.data.ai ? ' (Claude is reading the PDFs, this can take a minute)' : ''}…`;
+  renderDropSide();
+  try {
+    const r = await api('/api/preview', { method: 'POST', body: fd });
+    pending = r.files;
+    showImport();
+  } catch (e) { toast(e.message); }
+  finally { S.busy = ''; renderDropSide(); $('#file').value = ''; }
+}
+
+function showImport() {
+  const draw = () => {
+    $('#dlgfiles').innerHTML = pending.map((f, i) => {
+      const rows = f.rows.map(r => ({ ...r, amount: f.flip ? -r.amount : r.amount }));
+      const dates = rows.map(r => r.date).sort();
+      const out = rows.filter(r => r.amount < 0).reduce((a, r) => a - r.amount, 0);
+      return `<div class="ifile" data-i="${i}">
+        <div class="h">${esc(f.name)} <span>${f.method ? esc(f.method) + ' · ' : ''}${rows.length} transactions${dates.length ? ` · ${dates[0]} to ${dates[dates.length - 1]}` : ''}</span></div>
+        ${f.error ? `<div class="err">${esc(f.error)}</div>` : `
+        <div class="acct"><label for="acct${i}">Account</label><input id="acct${i}" class="acctin" value="${esc(f.account)}"></div>
+        <label><input type="checkbox" class="flip" ${f.flip ? 'checked' : ''}> Flip signs (purchases are shown as positive numbers)</label>
+        <table>${rows.slice(0, 5).map(r => `<tr><td>${esc(r.date)}</td><td>${esc(r.description)}</td><td>${fmt(r.amount)}</td></tr>`).join('')}</table>
+        <div class="hint">${fmt0(out)} going out across this file.</div>`}
+      </div>`;
+    }).join('');
+    const n = pending.filter(f => !f.error).reduce((a, f) => a + f.rows.length, 0);
+    $('#dlgok').textContent = `Import ${n.toLocaleString()} transactions`;
+    $('#dlgok').disabled = !n;
+    $('#dlgfiles').querySelectorAll('.ifile').forEach(el => {
+      const f = pending[+el.dataset.i];
+      el.querySelector('.flip')?.addEventListener('change', e => { f.flip = e.target.checked; draw(); });
+      el.querySelector('.acctin')?.addEventListener('input', e => { f.account = e.target.value; });
+    });
+  };
+  draw();
+  $('#importdlg').showModal();
+}
+
+$('#importdlg').addEventListener('close', async () => {
+  if ($('#importdlg').returnValue !== 'ok') return;
+  const files = pending.filter(f => !f.error && f.rows.length);
+  pending = [];
+  try {
+    const r = await api('/api/import', { json: { files } });
+    const added = r.summary.reduce((a, s) => a + s.added, 0), skipped = r.summary.reduce((a, s) => a + s.skipped, 0);
+    const lastMonth = files.flatMap(f => f.rows.map(x => x.date.slice(0, 7))).sort().pop();
+    if (lastMonth && added) S.period = lastMonth;
+    await load();
+    const unc = S.data.transactions.filter(t => t.category === 'Uncategorized').length;
+    const ids = r.summary.map(s => s.importId).filter(Boolean);
+    toast(`Imported ${added.toLocaleString()} transaction${added === 1 ? '' : 's'}${skipped ? `, skipped ${skipped} already here` : ''}.${unc ? ` ${unc} need a category.` : ''}`, [
+      ...(unc && S.data.ai ? [{ label: 'Sort with Claude', run: () => $('#aisort').click() }] : []),
+      ...(ids.length ? [{ label: 'Undo', run: async () => { for (const id of ids) await api('/api/imports/' + id, { method: 'DELETE' }); await load(); toast('Import undone.'); } }] : []),
+    ], 15000);
+  } catch (e) { toast(e.message); }
+});
+
+$('#file').onchange = e => readFiles(e.target.files);
+let dragDepth = 0;
+window.addEventListener('dragenter', e => { if ([...e.dataTransfer.types].includes('Files')) { dragDepth++; $('#overlay').hidden = false; } });
+window.addEventListener('dragleave', () => { dragDepth = Math.max(0, dragDepth - 1); if (!dragDepth) $('#overlay').hidden = true; });
+window.addEventListener('dragover', e => e.preventDefault());
+window.addEventListener('drop', e => { e.preventDefault(); dragDepth = 0; $('#overlay').hidden = true; readFiles(e.dataTransfer.files); });
+
+load().catch(e => { document.body.insertAdjacentHTML('beforeend', `<p class="band" style="color:var(--red)">Could not reach the Ledger server: ${esc(e.message)}</p>`); });
+}
