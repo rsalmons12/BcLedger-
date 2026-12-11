@@ -34,7 +34,7 @@ export function ledgerRoutes(pool, loadBook) {
   // Your rules first; then anything over $5,000 going out waits for a look (with Ledger's
   // guess kept); then Claude's rules and the built-in keywords.
   // Card payments, transfers, checks and Zelle keep their own buckets.
-  const OWN_BUCKET = ['Transfers', 'Credit card payments', 'Checks & payments to review', 'Owner draw'];
+  const OWN_BUCKET = ['Transfers', 'Credit card payments', 'Checks & payments to review', 'Owner draw', 'Loans to others', 'Loans received'];
   function fileIt(desc, amount, rules, names, account) {
     const n = normalize(desc);
     const rule = rules.find(x => n.includes(x.pattern) && names.includes(x.category));

@@ -27,7 +27,7 @@ export const isCardAccount = a => CARD.test(String(a || ''));
 // Payees in these categories never get a 1099 (employees get a W-2; tax offices, utilities,
 // insurers, banks, airlines and restaurants don't), however they were paid.
 const NEVER = new Set(['Wages', 'Taxes & licenses', 'Utilities', 'Phone & internet', 'Bank fees', 'Interest', 'Insurance', 'Meals', 'Travel',
-  'Software & subscriptions', 'Owner draw', 'Transfers', 'Credit card payments', 'Taxes', 'Fees & interest']);
+  'Software & subscriptions', 'Owner draw', 'Transfers', 'Credit card payments', 'Taxes', 'Fees & interest', 'Loans to others', 'Loans received']);
 const REVIEW = 'Checks & payments to review';
 // How it was paid: check and Zelle are yours to report; payment apps and cards usually report it themselves (1099-K).
 function method(t) {
@@ -430,6 +430,9 @@ export function accountantRoutes(pool, reports, ledger) {
     const byClaude = p.toCheck.filter(t => t.woBy === 'claude'), byYou = p.toCheck.filter(t => t.woBy === 'you');
     const ded = list => usd(list.reduce((s, t) => s - t.amount * (t.share || 0), 0));
     const line = '-'.repeat(64);
+    const loans = await all(`SELECT category, COALESCE(SUM(-amount) FILTER (WHERE amount < 0), 0)::float AS out, COALESCE(SUM(amount) FILTER (WHERE amount > 0), 0)::float AS in
+      FROM transactions WHERE book_id = $1 AND category IN ('Loans to others', 'Loans received') AND date BETWEEN $2 AND $3 AND NOT voided GROUP BY category ORDER BY category`,
+    [bookId, `${year}-01-01`, `${year}-12-31`]);
     const readme = [
       `${b.legal_name || b.name}`, `Books for ${year}, prepared with Ledger on ${new Date().toISOString().slice(0, 10)}`,
       ...(b.address ? [b.address.replace(/\n/g, ', ')] : []), line,
@@ -447,6 +450,8 @@ export function accountantRoutes(pool, reports, ledger) {
       '', 'ACCOUNTS', line, ...p.ready.accounts.map(a => `${a.account}: ${a.count} transactions${a.missing.length ? `; NO TRANSACTIONS in ${a.missing.map(m => MON[m - 1]).join(', ')}` : ', every month'}`),
       '', 'STILL OPEN', line, ...(todo.length ? todo.map(i => `- ${i.title}${i.detail ? `. ${i.detail}` : ''}`) : ['- Nothing: every checklist item is done.']),
       ...notes.map(i => `- Note: ${i.title}${i.detail ? `. ${i.detail}` : ''}`),
+      ...(loans.length ? ['', 'LOANS (not income or expenses; for the balance sheet)', line,
+        ...loans.map(x => `- ${x.category}: ${usd(x.out)} out, ${usd(x.in)} in during ${year}. Every line is on the Transactions sheet.`)] : []),
       '', 'WRITE-OFF DECISIONS', line,
       `- ${byClaude.length} decided by Claude (${usd(byClaude.reduce((s, t) => s - t.amount, 0))} spent, ${ded(byClaude)} counted as deductible).`,
       `- ${byYou.length} decided by the owner (${usd(byYou.reduce((s, t) => s - t.amount, 0))} spent, ${ded(byYou)} counted as deductible).`,

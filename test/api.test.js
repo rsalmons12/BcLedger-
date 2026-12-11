@@ -946,3 +946,25 @@ test('Contractors: add once, pick while sorting, on the 1099 list; payees from c
   const rm = await c(`${B}/contractors/${encodeURIComponent(add.data.contractors[0].key)}`, { method: 'DELETE' });
   assert.deepEqual(rm.data.contractors.map(x => x.name), ['John Smith']);
 });
+
+test('Loans to others are not expenses, and the CPA note lists them', { skip }, async () => {
+  const c = client();
+  await c('/api/auth/login', { json: { email: 'a@example.com', password: 'correct horse battery' } });
+  const nb = await c('/api/books', { json: { name: 'Lender Co', kind: 'business' } });
+  const B = `/api/b/${nb.data.id}`;
+  await c(`${B}/import`, { json: { files: [{ name: 'bank.csv', account: 'Business Checking', rows: [
+    { date: '2026-01-30', description: 'WIRE TYPE:BOOK OUT DATE:260130 TIME:1411 ET TRN:2026013000564841 RELATED', amount: -100000 },
+    { date: '2026-06-30', description: 'WIRE IN FROM RELATED BUSINESS', amount: 20000 },
+    { date: '2026-02-01', description: 'CUSTOMER DEPOSIT', amount: 50000 }] }] } });
+  let d = (await c(`${B}/data`)).data;
+  assert.ok(d.categories.some(x => x.name === 'Loans to others' && x.kind === 'transfer'));
+  const wire = d.transactions.find(t => t.amount === -100000), back = d.transactions.find(t => t.amount === 20000);
+  await c(`${B}/transactions/bulk`, { json: { ids: [wire.id, back.id], category: 'Loans to others', learn: false } });
+  d = (await c(`${B}/data`)).data;
+  assert.equal(d.transactions.find(t => t.id === wire.id).wo.k, 'na');
+  const tax = (await c(`${B}/reports/tax-summary?year=2026`)).data;
+  assert.equal(tax.deductions || 0, 0, 'the loan is not a deduction');
+  const zip = await c(`${B}/reports/year-end?year=2026&format=zip`);
+  const readme = await zipText(zip.buf, 'Read me first.txt');
+  assert.match(readme, /Loans to others: \$100,000\.00 out, \$20,000\.00 in during 2026/);
+});
