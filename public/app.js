@@ -5,6 +5,7 @@ import * as budgets from './budgets.js';
 import * as documents from './documents.js';
 import * as settings from './settings.js';
 import * as checks from './checks.js';
+import * as review from './review.js';
 
 const short = n => n < 0 ? '−' + short(-n) : Math.abs(n) >= 1000 ? '$' + (n / 1000).toFixed(Math.abs(n) >= 10000 ? 0 : 1).replace(/\.0$/, '') + 'k' : '$' + Math.round(n);
 const prevMonth = k => { let [y, m] = k.split('-').map(Number); m--; if (!m) { m = 12; y--; } return `${y}-${String(m).padStart(2, '0')}`; };
@@ -45,7 +46,7 @@ function render() {
   $('#period').hidden = !has;
   renderPeriod(); renderDropSide();
   if (!has) return;
-  renderSummary(); renderBuckets(); drawChart(); renderFilters(); renderTable(); renderAdmin();
+  renderSummary(); renderReview(); renderBuckets(); drawChart(); renderFilters(); renderTable(); renderAdmin();
 }
 
 function renderPeriod() {
@@ -75,7 +76,7 @@ function renderSummary() {
   const isMonth = /^\d{4}-\d{2}$/.test(S.period);
   const prev = isMonth ? totals(prevMonth(S.period)) : null;
   const hasPrev = prev && S.data.transactions.some(t => t.date.startsWith(prevMonth(S.period)));
-  const unc = S.data.transactions.filter(t => inPeriod(t) && t.category === 'Uncategorized').length;
+  const todo = review.count(S.data);
   const verb = cur.net >= 0 ? `kept ${fmt0(cur.net)}` : `overspent by ${fmt0(-cur.net)}`;
   $('#headline').textContent = `${periodLabel()}: ${fmt0(cur.out)} out, ${fmt0(cur.inc)} in, ${verb}`;
   const delta = (a, b, upIsBad) => {
@@ -89,9 +90,29 @@ function renderSummary() {
     <div class="kpi out"><div class="l">Spent</div><div class="v">${fmt0(cur.out)}</div>${delta(cur.out, prev?.out, true)}</div>
     <div class="kpi"><div class="l">Earned</div><div class="v">${fmt0(cur.inc)}</div>${delta(cur.inc, prev?.inc, false)}</div>
     <div class="kpi"><div class="l">Net</div><div class="v">${cur.net < 0 ? '−' : ''}${fmt0(Math.abs(cur.net))}</div><span class="d">${savings !== null ? `${savings}% of income kept` : ' '}</span></div>
-    <div class="kpi"><div class="l">Need a category</div><div class="v">${unc}</div>${unc ? `<button id="showunc">Show them</button>` : '<span class="d">All filed</span>'}</div>`;
+    <div class="kpi"><div class="l">To review</div><div class="v">${todo}</div>${todo ? `<button id="showunc">Review them</button>` : '<span class="d">All filed</span>'}</div>`;
   const b = $('#showunc');
-  if (b) b.onclick = () => { S.cat = 'Uncategorized'; S.lim = 200; renderFilters(); renderTable(); renderBuckets(); $('#txsec').scrollIntoView({ behavior: 'smooth' }); };
+  if (b) b.onclick = () => $('#review').scrollIntoView({ behavior: 'smooth' });
+}
+
+function renderReview() {
+  review.render($('#review'), { data: S.data, catOptions: (sel, blank) => catOptions(sel, blank), fileTx, reload: load,
+    showCategory: c => { S.cat = c; S.period = 'all'; S.lim = 500; render(); $('#txsec').scrollIntoView({ behavior: 'smooth' }); } });
+}
+
+// File one transaction. Ledger learns the merchant and files the others like it; the toast can take that back.
+async function fileTx(id, cat) {
+  const before = snapshot([id]);
+  try {
+    const r = await api(B(`/transactions/${encodeURIComponent(id)}`), { method: 'PATCH', json: { category: cat } });
+    await load();
+    const ids = r.learned.map(x => x.id), pat = r.learned[0]?.pattern;
+    const forget = async () => { for (const rid of ids) await api(B(`/rules/${rid}`), { method: 'DELETE' }); };
+    toast(pat ? `Filed as ${cat}. From now on “${pat}” goes to ${cat}${r.changed ? `, and ${r.changed} more like it moved` : ''}.` : `Filed as ${cat}.`, [
+      ...(pat ? [{ label: 'Just this one', run: async () => { await forget(); await load(); toast(`Only this one is ${cat}.`); } }] : []),
+      { label: 'Undo', run: async () => { await forget(); await api(B('/transactions/restore'), { json: { rows: before } }); await load(); toast('Undone.'); } },
+    ], 12000);
+  } catch (err) { toast(err.message); }
 }
 
 function renderBuckets() {
@@ -204,19 +225,7 @@ $('#tx').addEventListener('change', async e => {
     e.target.checked ? S.sel.add(id) : S.sel.delete(id);
     renderBulk(); return;
   }
-  if (e.target.classList.contains('catsel')) {
-    const cat = e.target.value, before = snapshot([id]), t = byId(id);
-    try {
-      await api(B(`/transactions/${encodeURIComponent(id)}`), { method: 'PATCH', json: { category: cat } });
-      const { pattern } = await api(B('/suggest-rule?description=') + encodeURIComponent(t.description));
-      await load();
-      const similar = S.data.transactions.filter(x => x.id !== id && x.source !== 'manual' && x.category !== cat && x.description.toLowerCase().replace(/[^a-z0-9&]+/g, ' ').includes(pattern)).length;
-      toast(`Filed as ${cat}.${pattern ? ` Always file “${pattern}” as ${cat}?${similar ? ` (${similar} more like it)` : ''}` : ''}`, [
-        ...(pattern && pattern.length >= 2 ? [{ label: 'Make rule', run: async () => { const r = await api(B('/rules'), { json: { pattern, category: cat } }); await load(); toast(`Rule added. ${r.changed} transaction${r.changed === 1 ? '' : 's'} re-filed.`); } }] : []),
-        undoRestore(before),
-      ], 12000);
-    } catch (err) { toast(err.message); }
-  }
+  if (e.target.classList.contains('catsel')) await fileTx(id, e.target.value);
 });
 
 $('#tx').addEventListener('click', async e => {
@@ -242,9 +251,12 @@ $('#ckall').onchange = e => {
 $('#bulkclear').onclick = () => { S.sel.clear(); renderTable(); };
 $('#bulkmove').onclick = async () => {
   const ids = [...S.sel], cat = $('#bulkcat').value, before = snapshot(ids);
-  await api(B('/transactions/bulk'), { json: { ids, category: cat } });
+  const r = await api(B('/transactions/bulk'), { json: { ids, category: cat } });
   S.sel.clear(); await load();
-  toast(`Moved ${ids.length} to ${cat}.`, [undoRestore(before)]);
+  const forget = async () => { for (const x of r.learned) await api(B(`/rules/${x.id}`), { method: 'DELETE' }); };
+  toast(`Moved ${ids.length} to ${cat}.${r.learned.length ? ` Ledger will file ${r.learned.length === 1 ? `“${r.learned[0].pattern}”` : `these ${r.learned.length} places`} this way from now on${r.changed ? ` (${r.changed} more moved)` : ''}.` : ''}`,
+    [...(r.learned.length ? [{ label: 'Just these', run: async () => { await forget(); await load(); toast('Done. Only these were moved.'); } }] : []),
+      { label: 'Undo', run: async () => { await forget(); await api(B('/transactions/restore'), { json: { rows: before } }); await load(); toast('Undone.'); } }]);
 };
 $('#bulkdel').onclick = async () => {
   const ids = [...S.sel], before = snapshot(ids);
@@ -426,10 +438,10 @@ $('#importdlg').addEventListener('close', async () => {
     const lastMonth = files.flatMap(f => f.rows.map(x => x.date.slice(0, 7))).sort().pop();
     if (lastMonth && added) S.period = lastMonth;
     await load();
-    const unc = S.data.transactions.filter(t => t.category === 'Uncategorized').length;
+    const todo = review.count(S.data);
     const ids = r.summary.map(s => s.importId).filter(Boolean);
-    toast(`Imported ${added.toLocaleString()} transaction${added === 1 ? '' : 's'}${skipped ? `, skipped ${skipped} already here` : ''}${cleared ? `, and marked ${cleared} check${cleared === 1 ? '' : 's'} from the register as cleared` : ''}.${unc ? ` ${unc} need a category.` : ''}`, [
-      ...(unc && S.data.ai ? [{ label: 'Sort with Claude', run: () => $('#aisort').click() }] : []),
+    toast(`Imported ${added.toLocaleString()} transaction${added === 1 ? '' : 's'}${skipped ? `, skipped ${skipped} already here` : ''}${cleared ? `, and marked ${cleared} check${cleared === 1 ? '' : 's'} from the register as cleared` : ''}.${r.claude?.sorted ? ` Claude sorted ${r.claude.sorted}.` : ''} ${todo ? `${todo} to review, everything else is filed.` : 'Everything is filed.'}`, [
+      ...(todo ? [{ label: 'Review', run: () => $('#review').scrollIntoView({ behavior: 'smooth' }) }] : []),
       ...(ids.length ? [{ label: 'Undo', run: async () => { for (const id of ids) await api(B('/imports/' + id), { method: 'DELETE' }); await load(); toast('Import undone.'); } }] : []),
     ], 15000);
   } catch (e) { toast(e.message); }

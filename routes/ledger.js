@@ -30,20 +30,43 @@ export function ledgerRoutes(pool, loadBook) {
   const rulesFor = bookId => all('SELECT id, pattern, category, origin, created_at FROM rules WHERE book_id = $1 ORDER BY created_at DESC, id DESC', [bookId]);
   const orderedRules = async bookId => (await rulesFor(bookId)).sort((a, b) => (a.origin === b.origin ? b.pattern.length - a.pattern.length : a.origin === 'you' ? -1 : 1));
 
-  function fileIt(desc, amount, rules, names) {
+  function fileIt(desc, amount, rules, names, account) {
     const n = normalize(desc);
     const rule = rules.find(x => n.includes(x.pattern));
     if (rule && names.includes(rule.category)) return { category: rule.category, source: rule.origin === 'claude' ? 'claude' : 'rule' };
-    return { category: categorizeFor(desc, amount, names), source: 'auto' };
+    return { category: categorizeFor(desc, amount, names, account), source: 'auto' };
+  }
+
+  // When someone files a transaction by hand, remember that merchant and file the others like it.
+  // Returns the rules made, and how many other transactions moved.
+  // Remember a payee typed by hand (a check's "pay to"), so their next Zelle or bank payment files itself.
+  async function learnPayee(bookId, payee, category) {
+    const key = merchantKey(payee);
+    if (['Uncategorized', 'Checks & payments to review'].includes(category) || key.length < 3 || /\d/.test(key)) return;
+    await pool.query(`INSERT INTO rules (book_id, pattern, category, origin) VALUES ($1, $2, $3, 'you')
+      ON CONFLICT (book_id, pattern) DO UPDATE SET category = excluded.category, origin = 'you'`, [bookId, key, category]);
+    await refile(bookId);
+  }
+  r.learnPayee = learnPayee;
+
+  async function learn(bookId, ids, category) {
+    if (['Uncategorized', 'Checks & payments to review'].includes(category)) return { learned: [], changed: 0 };
+    const rows = await all('SELECT description FROM transactions WHERE book_id = $1 AND id = ANY($2::text[])', [bookId, ids]);
+    const keys = [...new Set(rows.filter(t => !checkNumber(t.description)).map(t => merchantKey(t.description)))]
+      .filter(k => k.length >= 3 && !/\d/.test(k)).slice(0, 200);
+    if (!keys.length) return { learned: [], changed: 0 };
+    const { rows: made } = await pool.query(`INSERT INTO rules (book_id, pattern, category, origin) SELECT $1, p, $3, 'you' FROM unnest($2::text[]) AS p
+      ON CONFLICT (book_id, pattern) DO UPDATE SET category = excluded.category, origin = 'you' RETURNING id, pattern`, [bookId, keys, category]);
+    return { learned: made, changed: await refile(bookId) };
   }
 
   // Re-file everything nobody set by hand. Returns how many changed.
   async function refile(bookId, db = pool) {
     const [rules, names] = await Promise.all([orderedRules(bookId), categoryNames(bookId)]);
-    const { rows } = await db.query("SELECT id, description, amount, category, source FROM transactions WHERE book_id = $1 AND source != 'manual'", [bookId]);
+    const { rows } = await db.query("SELECT id, account, description, amount, category, source FROM transactions WHERE book_id = $1 AND source != 'manual' AND check_no IS NULL", [bookId]);
     const ids = [], cats = [], srcs = [];
     for (const t of rows) {
-      const f = fileIt(t.description, t.amount, rules, names);
+      const f = fileIt(t.description, t.amount, rules, names, t.account);
       if (f.category !== t.category || f.source !== t.source) { ids.push(t.id); cats.push(f.category); srcs.push(f.source); }
     }
     if (ids.length) {
@@ -150,7 +173,7 @@ export function ledgerRoutes(pool, loadBook) {
       const n = (seen.get(base) || 0) + 1; // two identical coffees on one day are both real
       seen.set(base, n);
       const given = x.category && resolveCategory(x.category, names);
-      const f = given ? { category: given, source: 'manual' } : fileIt(description, amount, rules, names);
+      const f = given ? { category: given, source: 'manual' } : fileIt(description, amount, rules, names, account);
       cols.id.push(crypto.createHash('sha1').update(`${base}#${n}`).digest('hex').slice(0, 20));
       cols.date.push(date); cols.description.push(description); cols.amount.push(amount);
       cols.category.push(f.category); cols.source.push(f.source);
@@ -184,7 +207,10 @@ export function ledgerRoutes(pool, loadBook) {
       }
       return out;
     });
-    res.json({ summary });
+    // Whatever the rules and keywords couldn't place, Claude sorts right away.
+    let claude = null;
+    if (aiEnabled() && summary.some(s => s.added)) claude = await sortWithClaude(req.book).catch(e => { console.error(e); return { error: true }; });
+    res.json({ summary, claude });
   });
 
   // Cash and anything not on a statement.
@@ -207,25 +233,32 @@ export function ledgerRoutes(pool, loadBook) {
   r.patch(`${B}/transactions/:id`, async (req, res) => {
     const bookId = req.book.id;
     const { category, note } = req.body || {};
+    let taught = { learned: [], changed: 0 };
     if (category !== undefined) {
       if (!(await categoryNames(bookId)).includes(category)) return res.status(400).json({ error: 'Unknown category' });
       await pool.query("UPDATE transactions SET category = $1, source = 'manual' WHERE book_id = $2 AND id = $3", [category, bookId, req.params.id]);
+      if (req.body.learn !== false) taught = await learn(bookId, [req.params.id], category);
     }
     if (note !== undefined) await pool.query('UPDATE transactions SET note = $1 WHERE book_id = $2 AND id = $3', [String(note).slice(0, 500), bookId, req.params.id]);
-    res.json({ ok: true });
+    res.json({ ok: true, ...taught });
   });
 
   r.post(`${B}/transactions/bulk`, async (req, res) => {
     const bookId = req.book.id;
-    const { category, remove } = req.body || {};
+    const { category, remove, confirm } = req.body || {};
     const ids = Array.isArray(req.body?.ids) ? req.body.ids.map(String).slice(0, 20000) : null;
     if (!ids) return res.status(400).json({ error: 'ids required' });
+    let taught = { learned: [], changed: 0 };
     if (remove) await pool.query('DELETE FROM transactions WHERE book_id = $1 AND id = ANY($2::text[])', [bookId, ids]);
-    else {
+    else if (confirm) {
+      // "Looks right": keep the categories Ledger or Claude picked, and lock them in.
+      await pool.query("UPDATE transactions SET source = 'manual' WHERE book_id = $1 AND id = ANY($2::text[])", [bookId, ids]);
+    } else {
       if (!(await categoryNames(bookId)).includes(category)) return res.status(400).json({ error: 'Unknown category' });
       await pool.query("UPDATE transactions SET category = $1, source = 'manual' WHERE book_id = $2 AND id = ANY($3::text[])", [category, bookId, ids]);
+      if (req.body.learn !== false) taught = await learn(bookId, ids, category);
     }
-    res.json({ ok: true });
+    res.json({ ok: true, ...taught });
   });
 
   // Put back transactions exactly as they were (Undo).
@@ -314,8 +347,13 @@ export function ledgerRoutes(pool, loadBook) {
 
   // Ask Claude to sort what's still Uncategorized; remember its answers as rules.
   r.post(`${B}/ai/sort`, async (req, res) => {
-    const bookId = req.book.id;
     if (!aiEnabled()) return res.status(400).json({ error: 'Claude is not set up on this server.' });
+    try { res.json(await sortWithClaude(req.book)); }
+    catch (e) { console.error(e); return res.status(502).json({ error: 'Claude request failed. Try again in a minute.' }); }
+  });
+
+  async function sortWithClaude(book) {
+    const bookId = book.id;
     const todo = await all("SELECT id, description, amount FROM transactions WHERE book_id = $1 AND category = 'Uncategorized' AND source != 'manual' AND NOT voided", [bookId]);
     const byKey = new Map();
     for (const t of todo) {
@@ -323,18 +361,17 @@ export function ledgerRoutes(pool, loadBook) {
       if (!byKey.has(k)) byKey.set(k, { key: k, description: t.description, amount: t.amount });
     }
     const uniq = [...byKey.values()].slice(0, 600);
-    if (!uniq.length) return res.json({ sorted: 0, rules: 0 });
-    let cats;
-    try { cats = await categorizeWithClaude(uniq, await categoryNames(bookId), req.book.kind); }
-    catch (e) { console.error(e); return res.status(502).json({ error: 'Claude request failed. Try again in a minute.' }); }
+    if (!uniq.length) return { sorted: 0, rules: 0 };
+    const names = (await categoryNames(bookId)).filter(c => c !== 'Checks & payments to review');
+    const cats = await categorizeWithClaude(uniq, names, book.kind);
     const keep = uniq.map((u, i) => [u.key, cats[i]]).filter(([k, c]) => c && k.length >= 3);
     const ins = keep.length ? await pool.query(
       `INSERT INTO rules (book_id, pattern, category, origin) SELECT $1, p, c, 'claude'
        FROM unnest($2::text[], $3::text[]) AS v(p, c) ON CONFLICT DO NOTHING`, [bookId, keep.map(k => k[0]), keep.map(k => k[1])]) : { rowCount: 0 };
     await refile(bookId);
     const { rows: [{ n }] } = await pool.query("SELECT COUNT(*)::int n FROM transactions WHERE book_id = $1 AND category = 'Uncategorized'", [bookId]);
-    res.json({ sorted: Math.max(0, todo.length - n), rules: ins.rowCount });
-  });
+    return { sorted: Math.max(0, todo.length - n), rules: ins.rowCount };
+  }
 
   r.get(`${B}/export.xlsx`, async (req, res) => {
     const rows = await all(`SELECT date::text, description, amount, category, account, note, check_no, payee FROM transactions

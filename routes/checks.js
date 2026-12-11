@@ -98,6 +98,7 @@ export function checksRoutes(pool, ledger) {
     const f = await fields(req, req.book.id);
     const out = await createCheck(req.book.id, f, req.user.id);
     if (out.duplicate) return res.status(409).json({ error: `Check #${f.check_no} is already in the register. Void it first if it's being rewritten.` });
+    if (f.source === 'manual') await ledger.learnPayee(req.book.id, f.payee, f.category);
     res.json(out);
   });
 

@@ -1,6 +1,6 @@
 // For the accountant: 1099 tracking and the year-end package.
 import { Router } from 'express';
-import { merchantKey, payeeName } from '../lib/categorize.js';
+import { merchantKey, payeeName, normalize, ZELLE, PAY_APP } from '../lib/categorize.js';
 import { sendXLSX } from '../lib/table.js';
 import { checkNumber, sendCSV } from './ledger.js';
 import { invoiceStatus } from './invoices.js';
@@ -13,9 +13,25 @@ const usd = n => `$${r2(n).toLocaleString('en-US', { minimumFractionDigits: 2, m
 const FORM = { 'Contract labor': 'NEC', 'Legal & professional': 'NEC', 'Repairs & maintenance': 'NEC', 'Rent or lease': 'MISC' };
 // Payments made through 2025: $600. From 2026: $2,000 (adjusted for inflation from 2027 on; check with your accountant).
 export const threshold1099 = year => (Number(year) <= 2025 ? 600 : 2000);
-// Card and payment-app payments are reported by the card company on a 1099-K, not by you.
-const CARD = /\b(card|visa|amex|american express|mastercard|master card|discover|credit|paypal|venmo|cash app|zelle|square)\b/i;
+// Card payments are reported by the card company on a 1099-K, not by you.
+const CARD = /\b(card|visa|amex|american express|mastercard|master card|discover|credit|square)\b/i;
 export const isCardAccount = a => CARD.test(String(a || ''));
+
+// Payees in these categories never get a 1099 (employees get a W-2; tax offices, utilities,
+// insurers, banks, airlines and restaurants don't), however they were paid.
+const NEVER = new Set(['Wages', 'Taxes & licenses', 'Utilities', 'Phone & internet', 'Bank fees', 'Interest', 'Insurance', 'Meals', 'Travel',
+  'Software & subscriptions', 'Owner draw', 'Transfers', 'Credit card payments', 'Taxes', 'Fees & interest']);
+const REVIEW = 'Checks & payments to review';
+// How it was paid: check and Zelle are yours to report; payment apps and cards usually report it themselves (1099-K).
+function method(t) {
+  if (t.check_no || checkNumber(t.description)) return 'check';
+  const n = normalize(t.description);
+  if (ZELLE.test(n)) return 'zelle';
+  if (PAY_APP.test(n) || PAY_APP.test(normalize(t.account))) return 'app';
+  if (isCardAccount(t.account)) return 'card';
+  return 'bank';
+}
+const METHOD = { check: 'Check', zelle: 'Zelle', app: 'App', card: 'Card', bank: 'Bank' };
 
 const yearOf = q => (/^\d{4}$/.test(String(q)) ? String(q) : String(new Date().getFullYear()));
 
@@ -23,7 +39,8 @@ export function accountantRoutes(pool, reports) {
   const r = Router();
   const all = async (sql, params) => (await pool.query(sql, params)).rows;
 
-  // Everyone paid in a 1099 category (or marked "track"), with totals by how they were paid.
+  // Everyone who may need a 1099: paid by check, Zelle or app (unless the category never needs one),
+  // or paid in a 1099 category, or marked "track". Totals are split by how they were paid.
   async function vendors1099(bookId, year) {
     const [rows, settings] = await Promise.all([
       all(`SELECT account, description, payee, check_no, category, -amount::float AS paid FROM transactions
@@ -35,27 +52,32 @@ export function accountantRoutes(pool, reports) {
     const groups = new Map();
     const unnamed = { count: 0, total: 0 };
     for (const t of rows) {
-      const isCheck = !t.payee && !t.check_no && checkNumber(t.description);
+      const how = method(t);
       const key = merchantKey(t.payee || t.description);
       const tracked = set[key]?.status === 'track';
-      if (!FORM[t.category] && !tracked) continue;
-      if (isCheck) { unnamed.count++; unnamed.total = r2(unnamed.total + t.paid); continue; }
+      const personal = ['check', 'zelle', 'app'].includes(how) && !NEVER.has(t.category);
+      if (!tracked && !FORM[t.category] && t.category !== REVIEW && !personal) continue;
+      if (how === 'check' && !t.payee) { unnamed.count++; unnamed.total = r2(unnamed.total + t.paid); continue; }
       let g = groups.get(key);
-      if (!g) groups.set(key, g = { key, name: '', fromPayee: false, nec: 0, misc: 0, card: 0, count: 0, categories: new Set() });
+      if (!g) groups.set(key, g = { key, name: '', fromPayee: false, nec: 0, misc: 0, app: 0, card: 0, count: 0, categories: new Set(), methods: new Set() });
+      g.methods.add(METHOD[how]);
       if (t.payee && !g.fromPayee) { g.name = t.payee; g.fromPayee = true; }
       if (!g.name || (!g.fromPayee && payeeName(t.description).length < g.name.length)) g.name = payeeName(t.description);
       g.count++;
       g.categories.add(t.category);
-      if (isCardAccount(t.account)) g.card = r2(g.card + t.paid);
+      if (how === 'card') g.card = r2(g.card + t.paid);
+      else if (how === 'app') g.app = r2(g.app + t.paid);
       else if (FORM[t.category] === 'MISC') g.misc = r2(g.misc + t.paid);
       else g.nec = r2(g.nec + t.paid);
     }
     const vendors = [...groups.values()].map(g => {
       const s = set[g.key] || { status: 'auto', w9: false };
-      const over = g.nec >= limit || g.misc >= limit;
-      const forms = [g.nec >= limit && '1099-NEC', g.misc >= limit && '1099-MISC'].filter(Boolean);
-      return { key: g.key, name: g.name, nec: g.nec, misc: g.misc, card: g.card, total: r2(g.nec + g.misc), count: g.count, categories: [...g.categories],
-        status: s.status, w9: s.w9, needs: over && s.status !== 'exempt', forms };
+      // App payments count too: if they went through the app's business option the app files a 1099-K instead; the CPA decides.
+      const nec = r2(g.nec + g.app);
+      const over = nec >= limit || g.misc >= limit;
+      const forms = [nec >= limit && '1099-NEC', g.misc >= limit && '1099-MISC'].filter(Boolean);
+      return { key: g.key, name: g.name, nec: g.nec, misc: g.misc, app: g.app, card: g.card, total: r2(nec + g.misc), count: g.count, categories: [...g.categories],
+        methods: [...g.methods], status: s.status, w9: s.w9, needs: over && s.status !== 'exempt', forms };
     }).sort((a, b) => b.needs - a.needs || b.total - a.total);
     return { year, threshold: limit, vendors, unnamedChecks: unnamed,
       needCount: vendors.filter(v => v.needs).length, missingW9: vendors.filter(v => v.needs && !v.w9).length };
@@ -64,16 +86,16 @@ export function accountantRoutes(pool, reports) {
   r.get(`${B}/reports/1099`, async (req, res) => {
     const rep = await vendors1099(req.book.id, yearOf(req.query.year));
     const rows = rep.vendors.map(v => ({ ...v, form: v.forms.join(', ') || (v.status === 'exempt' ? 'Not needed' : `Under $${rep.threshold.toLocaleString()}`),
-      w9text: v.w9 ? 'Yes' : 'No', cats: v.categories.join(', ') }));
-    const cols = [['Paid to', 'name', 30], ['Form', 'form', 20], ['Services (NEC)', 'nec', 15], ['Rent (MISC)', 'misc', 15], ['Paid by card (1099-K, not yours)', 'card', 18],
-      ['W-9 received', 'w9text', 12], ['Payments', 'count', 10], ['Categories', 'cats', 34]];
+      w9text: v.w9 ? 'Yes' : 'No', cats: v.categories.join(', '), how: v.methods.join(', ') }));
+    const cols = [['Paid to', 'name', 30], ['Form', 'form', 20], ['Check, Zelle & bank', 'nec', 16], ['Rent (MISC)', 'misc', 14], ['Cash App, Venmo, PayPal', 'app', 16],
+      ['Paid by card (1099-K, not yours)', 'card', 18], ['Paid by', 'how', 16], ['W-9 received', 'w9text', 12], ['Payments', 'count', 10], ['Categories', 'cats', 34]];
     if (req.query.format === 'csv') return sendCSV(res, `${req.book.name} 1099 vendors ${rep.year}.csv`, cols.map(c => c[0]), rows.map(v => cols.map(([, k]) => (typeof v[k] === 'number' && k !== 'count' ? v[k].toFixed(2) : v[k]))));
     if (req.query.format === 'xlsx') return sendXLSX(res, `${req.book.name} 1099 vendors ${rep.year}.xlsx`, [sheet1099(rep, rows, cols)]);
     res.json(rep);
   });
 
   const sheet1099 = (rep, rows, cols) => ({ name: `1099s ${rep.year}`, rows,
-    columns: cols.map(([header, key, width]) => ({ header, key, width, money: ['nec', 'misc', 'card'].includes(key) })) });
+    columns: cols.map(([header, key, width]) => ({ header, key, width, money: ['nec', 'misc', 'app', 'card'].includes(key) })) });
 
   // Mark a payee as needing a 1099 (track), not needing one (exempt), and whether the W-9 is in.
   r.post(`${B}/vendors`, async (req, res) => {
@@ -199,11 +221,12 @@ export function accountantRoutes(pool, reports) {
         { number: 'Owed to you at Dec 31', balance: r2(openInv.reduce((s, i) => s + i.total - i.paid, 0)), _bold: true }],
         columns: [['Invoice #', 'number', 22], ['Customer', 'customer', 28], ['Issued', 'issue_date', 13], ['Due', 'due_date', 13], ['Status', 'state', 12],
           ['Total', 'total', 14], ['Paid by Dec 31', 'paid', 15], ['Balance', 'balance', 14]].map(([header, key, width]) => ({ header, key, width, money: ['total', 'paid', 'balance'].includes(key), date: key.endsWith('_date') })) },
-      { name: '1099s', rows: [...v.vendors.map(x => ({ ...x, form: x.forms.join(', ') || (x.status === 'exempt' ? 'Not needed' : `Under $${v.threshold.toLocaleString()}`), w9text: x.w9 ? 'Yes' : 'No', cats: x.categories.join(', ') })),
+      { name: '1099s', rows: [...v.vendors.map(x => ({ ...x, form: x.forms.join(', ') || (x.status === 'exempt' ? 'Not needed' : `Under $${v.threshold.toLocaleString()}`), w9text: x.w9 ? 'Yes' : 'No', cats: x.categories.join(', '), how: x.methods.join(', ') })),
         ...(v.unnamedChecks.count ? [{}, { name: `${v.unnamedChecks.count} check(s) with no payee keyed in`, nec: v.unnamedChecks.total }] : []), {},
         { name: `Threshold for ${year}: $${v.threshold.toLocaleString()}. Card payments are reported by the card company (1099-K).` }],
-        columns: [['Paid to', 'name', 34], ['Form', 'form', 20], ['Services (NEC)', 'nec', 15], ['Rent (MISC)', 'misc', 15], ['Paid by card', 'card', 14], ['W-9 received', 'w9text', 12], ['Categories', 'cats', 34]]
-          .map(([header, key, width]) => ({ header, key, width, money: ['nec', 'misc', 'card'].includes(key) })) },
+        columns: [['Paid to', 'name', 34], ['Form', 'form', 20], ['Check, Zelle & bank', 'nec', 16], ['Rent (MISC)', 'misc', 14], ['Cash App, Venmo, PayPal', 'app', 16], ['Paid by card', 'card', 14],
+          ['Paid by', 'how', 16], ['W-9 received', 'w9text', 12], ['Categories', 'cats', 34]]
+          .map(([header, key, width]) => ({ header, key, width, money: ['nec', 'misc', 'app', 'card'].includes(key) })) },
       { name: 'Receipts', rows: files, columns: [['File', 'filename', 34], ['Type', 'kind', 10], ['Uploaded', 'uploaded', 13], ['Transaction date', 'tx_date', 15], ['Transaction', 'tx', 40], ['Amount', 'tx_amount', 14]]
         .map(([header, key, width]) => ({ header, key, width, money: key === 'tx_amount', date: key === 'uploaded' || key === 'tx_date' })) },
     ];

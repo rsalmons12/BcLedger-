@@ -342,3 +342,23 @@ table.rawtable{font-size:13px;border-collapse:collapse}
 .t99 .sub{font-size:12px;color:var(--mute);font-weight:400}
 .t99 select{font-size:13px;padding:4px 6px}
 .w9{display:inline-flex;gap:6px;align-items:center;font-size:13px;white-space:nowrap}
+
+.band.review{border-top:3px solid var(--red)}
+.rvgroup{margin-top:18px}
+.rvhead{display:flex;align-items:center;justify-content:space-between;gap:12px}
+.rvhead h3{font-family:var(--disp);font-size:20px;margin:0}
+.rvhead .n{display:inline-block;min-width:24px;padding:0 7px;border-radius:12px;background:var(--red);color:#111;font-family:var(--text);font-size:13px;text-align:center;vertical-align:middle}
+.rvgroup>.hint{margin:4px 0 8px}
+.rvtable{width:100%;border-collapse:collapse;font-size:14px}
+.rvtable td{border-top:1px solid var(--line);padding:8px 6px;vertical-align:middle}
+.rvtable td.dt{white-space:nowrap;color:var(--mute);width:110px}
+.rvtable td.amt{white-space:nowrap;width:110px;text-align:right}
+.rvtable td.amt.pos{color:var(--good)}
+.rvtable td:last-child{width:46%}
+.rvtable .meta{display:block;font-size:12px;color:var(--mute)}
+.rvtable .meta .ok{color:var(--good)}
+.rvtable .meta .warn{color:var(--red);font-weight:600}
+.rvtable select,.rvtable input{width:100%;font-size:14px;padding:6px 8px;min-height:36px}
+.rvcheck{display:grid;grid-template-columns:1.2fr 1fr auto;gap:6px}
+.btn.sm{padding:6px 12px;font-size:14px;min-height:34px}
+@media (max-width:700px){.rvtable td:last-child{width:auto}.rvtable tr{display:grid;grid-template-columns:auto 1fr auto}.rvtable td:last-child{grid-column:1/-1;border-top:0}.rvcheck{grid-template-columns:1fr 1fr auto}}

@@ -471,3 +471,93 @@ test('1099s and the year-end package', { skip }, async () => {
   // Changes need the app's request header, like every other change
   assert.equal((await a(`${B}/vendors`, { json: { key: 'x' }, csrf: false })).status, 403);
 });
+
+test('smart sorting: checks and card payments go to review buckets, and it learns', { skip }, async () => {
+  const a = S.a;
+  await a('/api/books', { json: { name: 'Smart Co' } });
+  const B = `/api/b/${(await a('/api/me')).data.books.find(b => b.name === 'Smart Co').id}`;
+  const upload = async (name, csv) => {
+    const form = new FormData(); form.append('files', new Blob([csv]), name);
+    const files = (await a(`${B}/preview`, { form })).data.files;
+    return a(`${B}/import`, { json: { files } });
+  };
+  await upload('business checking.csv', ['Date,Description,Amount', '2026-03-01,AMEX EPAYMENT ACH PMT,-1200', '2026-03-02,CHECK 5001,-1800',
+    '2026-04-02,CHECK 5002,-1800', '2026-03-03,BLUE SKY PLUMBING,-250', '2026-03-04,ZORBLAX WIDGETS 0042,-99', '2026-03-09,ZORBLAX WIDGETS 0077,-45',
+    '2026-03-10,CAPITAL ONE MOBILE PMT,-300', '2026-03-11,Client deposit,5000'].join('\n'));
+  await upload('amex card.csv', 'Date,Description,Amount\n2026-03-03,PAYMENT THANK YOU,1200\n2026-03-05,STAPLES 0042,-40\n');
+  let tx = (await a(`${B}/data`)).data.transactions;
+  const cat = d => tx.find(t => t.description.startsWith(d)).category;
+  assert.equal(cat('AMEX EPAYMENT'), 'Credit card payments');
+  assert.equal(cat('PAYMENT THANK YOU'), 'Credit card payments', 'the card side of the same payment');
+  assert.equal(cat('CHECK 5001'), 'Checks & payments to review');
+  assert.equal(cat('BLUE SKY PLUMBING'), 'Repairs & maintenance');
+  assert.equal(cat('ZORBLAX WIDGETS 0042'), 'Uncategorized');
+
+  // Card payments don't count as expenses (the card's purchases do)
+  const pnl = (await a(`${B}/reports/pnl?from=2026-01-01&to=2026-12-31&by=total`)).data;
+  assert.ok(!pnl.expenses.some(c => c.name === 'Credit card payments'));
+  assert.equal(pnl.totals.expenses.total, 1800 + 1800 + 250 + 99 + 45 + 40);
+
+  // Filing one Zorblax line files the other and future ones
+  const z = tx.find(t => t.description === 'ZORBLAX WIDGETS 0042');
+  const p = (await a(`${B}/transactions/${z.id}`, { method: 'PATCH', json: { category: 'Supplies' } })).data;
+  assert.equal(p.learned[0].pattern, 'zorblax widgets');
+  assert.equal(p.changed, 1);
+  tx = (await a(`${B}/data`)).data.transactions;
+  assert.equal(cat('ZORBLAX WIDGETS 0077'), 'Supplies');
+  await upload('business checking.csv', 'Date,Description,Amount\n2026-05-01,ZORBLAX WIDGETS 0102,-60\n');
+  tx = (await a(`${B}/data`)).data.transactions;
+  assert.equal(cat('ZORBLAX WIDGETS 0102'), 'Supplies', 'next month sorts itself');
+
+  // "Just this one" files without learning; checks never become rules
+  const plumb = tx.find(t => t.description === 'BLUE SKY PLUMBING');
+  assert.deepEqual((await a(`${B}/transactions/${plumb.id}`, { method: 'PATCH', json: { category: 'Supplies', learn: false } })).data.learned, []);
+  const ck = tx.find(t => t.description === 'CHECK 5002');
+  assert.deepEqual((await a(`${B}/transactions/${ck.id}`, { method: 'PATCH', json: { category: 'Rent or lease' } })).data.learned, []);
+
+  // Naming a check in the register files the bank line
+  const c = await a(`${B}/checks`, { json: { check_no: '5001', date: '2026-03-02', payee: 'Main St Properties', amount: 1800, category: 'Rent or lease' } });
+  assert.equal(c.data.matched, true);
+  tx = (await a(`${B}/data`)).data.transactions;
+  assert.ok(!tx.some(t => t.category === 'Checks & payments to review'));
+
+  // "Looks right" locks in what Ledger picked
+  const cc = tx.filter(t => t.category === 'Credit card payments').map(t => t.id);
+  await a(`${B}/transactions/bulk`, { json: { ids: cc, confirm: true } });
+  tx = (await a(`${B}/data`)).data.transactions;
+  assert.ok(tx.filter(t => cc.includes(t.id)).every(t => t.source === 'manual' && t.category === 'Credit card payments'));
+});
+
+test('checks, Zelle and Cash App payments are expenses and land on the 1099 list', { skip }, async () => {
+  const a = S.a;
+  await a('/api/books', { json: { name: 'Crew Co' } });
+  const B = `/api/b/${(await a('/api/me')).data.books.find(b => b.name === 'Crew Co').id}`;
+  const form = new FormData();
+  form.append('files', new Blob([['Date,Description,Amount', '2026-02-01,ZELLE TO JOHN SMITH 8812,-1500', '2026-03-01,ZELLE TO JOHN SMITH 9921,-1000',
+    '2026-02-15,CASH APP*MARIA LOPEZ,-2100', '2026-02-20,CHECK 7001,-400', '2026-02-21,ADP PAYROLL,-3000', '2026-02-22,Zelle payment from ACME LLC,4000'].join('\n')]), 'checking.csv');
+  const files = (await a(`${B}/preview`, { form })).data.files;
+  await a(`${B}/import`, { json: { files } });
+  const tx = (await a(`${B}/data`)).data.transactions;
+  const cat = d => tx.find(t => t.description.startsWith(d)).category;
+  assert.equal(cat('ZELLE TO JOHN'), 'Checks & payments to review');
+  assert.equal(cat('CASH APP'), 'Checks & payments to review');
+  assert.equal(cat('Zelle payment from'), 'Sales', 'money in by Zelle is a customer paying');
+  const pnl = (await a(`${B}/reports/pnl?from=2026-01-01&to=2026-12-31&by=total`)).data;
+  assert.equal(pnl.totals.expenses.total, 1500 + 1000 + 2100 + 400 + 3000, 'all counted as expenses');
+
+  let r = (await a(`${B}/reports/1099?year=2026`)).data;
+  const john = r.vendors.find(v => v.key === 'john smith');
+  assert.deepEqual([john.name, john.nec, john.needs, john.methods], ['John Smith', 2500, true, ['Zelle']]);
+  const maria = r.vendors.find(v => v.key === 'maria lopez');
+  assert.deepEqual([maria.app, maria.needs, maria.methods], [2100, true, ['App']]);
+  assert.ok(!r.vendors.some(v => /adp/.test(v.key)), 'payroll is never a 1099');
+  assert.deepEqual(r.unnamedChecks, { count: 1, total: 400 });
+
+  // Filing John as Contract labor teaches it, and he stays on the list
+  const j = tx.find(t => t.description.startsWith('ZELLE TO JOHN SMITH 8812'));
+  const p = (await a(`${B}/transactions/${j.id}`, { method: 'PATCH', json: { category: 'Contract labor' } })).data;
+  assert.equal(p.learned[0].pattern, 'john smith');
+  assert.equal(p.changed, 1);
+  r = (await a(`${B}/reports/1099?year=2026`)).data;
+  assert.deepEqual(r.vendors.find(v => v.key === 'john smith').categories, ['Contract labor']);
+});

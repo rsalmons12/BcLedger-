@@ -1,0 +1,120 @@
+// "To review": the short list of things Ledger wasn't sure about, so nobody has to
+// go through every transaction. Checks and Zelle/app payments to name, credit card
+// payments to confirm (and match to the card statement), Claude's picks, and leftovers.
+import { $, $$, esc, fmt, niceDate, api, toast, B, can } from './lib.js';
+
+const REVIEW = 'Checks & payments to review', CCP = 'Credit card payments';
+const isCard = a => /\b(card|visa|amex|american express|mastercard|master card|discover|credit)\b/i.test(String(a || ''));
+const checkNo = d => (String(d).match(/\b(?:check|chk|ck|cheque)\s*(?:no\.?|number|num|#)?\s*#?\s*0*(\d{1,10})\b/i) || [])[1] || null;
+const days = (a, b) => Math.abs(new Date(a) - new Date(b)) / 864e5;
+const SHOW = 30;
+
+// Payment from the bank ↔ the same payment on the card statement.
+function matchCardPayments(list) {
+  const bank = list.filter(t => !isCard(t.account) && t.amount < 0), card = list.filter(t => isCard(t.account) && t.amount > 0);
+  const used = new Set(), match = new Map();
+  for (const b of bank) {
+    const c = card.find(c => !used.has(c.id) && Math.abs(c.amount + b.amount) < 0.005 && days(c.date, b.date) <= 10);
+    if (c) { used.add(c.id); match.set(b.id, c); match.set(c.id, b); }
+  }
+  return match;
+}
+
+export function groups(data) {
+  const tx = data.transactions;
+  const cards = tx.filter(t => t.category === CCP);
+  const match = matchCardPayments(cards);
+  return {
+    pay: tx.filter(t => t.category === REVIEW),
+    // A payment that shows on both the bank and the card statement is clearly right; only the rest need a look.
+    card: cards.filter(t => t.source !== 'manual' && !match.has(t.id)),
+    claude: tx.filter(t => t.source === 'claude' && t.category !== 'Uncategorized'),
+    unc: tx.filter(t => t.category === 'Uncategorized'),
+    match,
+  };
+}
+
+export const count = data => { const g = groups(data); return g.pay.length + g.card.length + g.claude.length + g.unc.length; };
+
+// el: the panel. opts: { data, catOptions, fileTx(id, cat), reload, showCategory(cat) }
+export function render(el, opts) {
+  const { data } = opts;
+  const g = groups(data);
+  const total = g.pay.length + g.card.length + g.claude.length + g.unc.length;
+  el.hidden = !total;
+  if (!total) return;
+  const edit = can('write');
+  // Earlier named checks, to guess recurring ones (same amount → probably the same payee).
+  const named = data.transactions.filter(t => t.check_no && t.payee).sort((a, b) => b.date.localeCompare(a.date));
+  const guess = t => named.find(n => Math.abs(n.amount - t.amount) < 0.005);
+  const payees = [...new Set(named.map(t => t.payee))].sort();
+  const sel = (t, blank) => `<select class="rvcat" aria-label="Category">${opts.catOptions(blank ? '' : t.category, blank)}</select>`;
+  const more = (list, cat) => list.length > SHOW ? `<p class="hint">${list.length - SHOW} more. ${cat ? `<a href="#" data-showcat="${esc(cat)}">See them all in the list below</a>` : ''}</p>` : '';
+
+  const payRows = g.pay.slice(0, SHOW).map(t => {
+    const no = checkNo(t.description), s = no && guess(t);
+    return `<tr data-id="${esc(t.id)}" data-no="${esc(no || '')}">
+      <td class="dt">${niceDate(t.date)}</td>
+      <td>${no ? `<b>Check #${esc(no)}</b>` : esc(t.description)}<span class="meta">${esc(t.account)}${s ? ` · same amount as check #${esc(s.check_no)} to <b>${esc(s.payee)}</b>` : ''}</span></td>
+      <td class="num amt">${fmt(t.amount)}</td>
+      <td>${!edit ? '' : no
+        ? `<div class="rvcheck"><input class="rvpayee" list="rvpayees" placeholder="Pay to" aria-label="Pay to" value="${esc(s?.payee || '')}">
+            <select class="rvcat" aria-label="Category">${opts.catOptions(s?.category || '', 'Let Ledger pick')}</select>
+            <button class="btn sm" data-act="name">Save</button></div>`
+        : sel(t, 'Pick a category')}</td></tr>`;
+  }).join('');
+
+  const cardRows = g.card.slice(0, SHOW).map(t => {
+    const m = g.match.get(t.id);
+    const status = m ? `<span class="ok">Matched with ${esc(m.account)}, ${niceDate(m.date)}</span>`
+      : isCard(t.account) ? '<span class="hint">The bank side isn\'t uploaded yet</span>'
+        : '<span class="warn">No card statement shows this payment. Upload it so the purchases on that card are counted.</span>';
+    return `<tr data-id="${esc(t.id)}"><td class="dt">${niceDate(t.date)}</td><td>${esc(t.description)}<span class="meta">${esc(t.account)} · ${status}</span></td>
+      <td class="num amt${t.amount > 0 ? ' pos' : ''}">${fmt(t.amount)}</td><td>${edit ? sel(t) : ''}</td></tr>`;
+  }).join('');
+
+  const pickRows = list => list.slice(0, SHOW).map(t => `<tr data-id="${esc(t.id)}"><td class="dt">${niceDate(t.date)}</td>
+    <td>${esc(t.description)}<span class="meta">${esc(t.account)}</span></td><td class="num amt${t.amount > 0 ? ' pos' : ''}">${fmt(t.amount)}</td>
+    <td>${edit ? sel(t, t.category === 'Uncategorized' ? 'Pick a category' : undefined) : esc(t.category)}</td></tr>`).join('');
+
+  const section = (key, title, sub, rows, list, extra = '') => list.length ? `
+    <div class="rvgroup" data-g="${key}">
+      <div class="rvhead"><h3>${title} <span class="n">${list.length}</span></h3>${extra}</div>
+      <p class="hint">${sub}</p>
+      <table class="rvtable"><tbody>${rows}</tbody></table>${more(list, key === 'claude' ? '' : list[0].category)}
+    </div>` : '';
+
+  el.innerHTML = `
+    <div class="ph"><h2>To review</h2><span class="hint">${total} item${total === 1 ? '' : 's'} Ledger wasn't sure about. Everything else is already filed.</span></div>
+    <datalist id="rvpayees">${payees.map(p => `<option value="${esc(p)}">`).join('')}</datalist>
+    ${section('pay', 'Checks, Zelle &amp; app payments', 'Counted as expenses and on the 1099 list. Type who a check was made out to and it goes into the check register; Ledger remembers that payee next time.', payRows, g.pay)}
+    ${section('card', 'Credit card payments', 'Paying off a card moves money between your own accounts, so it isn\'t an expense: the purchases on the card statement are.', cardRows, g.card,
+      edit ? '<button class="btn sm ghost" data-confirm="card">Looks right</button>' : '')}
+    ${section('claude', 'Sorted by Claude', 'Claude filed these. Change any that are wrong; Ledger learns from it.', pickRows(g.claude), g.claude,
+      edit ? '<button class="btn sm ghost" data-confirm="claude">Looks right</button>' : '')}
+    ${section('unc', 'Need a category', 'Pick one. Ledger files everything else from the same place the same way, now and on future uploads.', pickRows(g.unc), g.unc)}`;
+
+  $$('.rvcat', el).forEach(s => s.onchange = () => {
+    const tr = s.closest('tr');
+    if (tr.dataset.no) return; // checks save with their payee
+    if (s.value) opts.fileTx(tr.dataset.id, s.value);
+  });
+  $$('[data-act="name"]', el).forEach(b => b.onclick = async () => {
+    const tr = b.closest('tr'), t = data.transactions.find(x => x.id === tr.dataset.id);
+    const payee = $('.rvpayee', tr).value.trim();
+    if (!payee) { $('.rvpayee', tr).focus(); return toast('Type who the check was made out to.'); }
+    b.disabled = true;
+    try {
+      const r = await api(B('/checks'), { json: { check_no: tr.dataset.no, date: t.date, payee, amount: -t.amount, category: $('.rvcat', tr).value, account: t.account } });
+      await opts.reload();
+      toast(`Check #${tr.dataset.no} to ${payee} filed as ${r.category}.`);
+    } catch (e) { toast(e.message); b.disabled = false; }
+  });
+  $$('[data-confirm]', el).forEach(b => b.onclick = async () => {
+    const ids = g[b.dataset.confirm].map(t => t.id);
+    await api(B('/transactions/bulk'), { json: { ids, confirm: true } });
+    await opts.reload();
+    toast(`Confirmed ${ids.length}.`);
+  });
+  $$('[data-showcat]', el).forEach(a => a.onclick = e => { e.preventDefault(); opts.showCategory(a.dataset.showcat); });
+}

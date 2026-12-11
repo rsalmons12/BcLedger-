@@ -119,23 +119,25 @@ async function t99(el) {
   const edit = can('write');
   const limit = `$${r.threshold.toLocaleString()}`;
   $('#t99', el).innerHTML = `
-    <p class="hint">Anyone you paid ${limit} or more in ${r.year} for services (contract labor, legal and professional, repairs) or rent needs a 1099 by January 31.
-      Ledger totals checks, bank transfers and cash. Card and PayPal payments don't count: the card company reports those. Corporations usually don't get one, except lawyers.
-      Ask each payee for a W-9 before you pay them. Not tax advice: your accountant has the final word.</p>
+    <p class="hint">Everyone you paid by check, Zelle, Cash App, Venmo or PayPal is listed, plus contractors, lawyers, repair companies and landlords however you paid them.
+      Anyone paid ${limit} or more in ${r.year} needs a 1099 by January 31; get a W-9 from each before you pay. Payroll, taxes, utilities, insurance and card payments never need one.
+      Card payments don't count toward the total (the card company reports them). Cash App, Venmo and PayPal do, but if you paid through the app's business option the app reports it instead: ask your CPA.
+      Corporations usually don't get one, except lawyers: mark them "Not needed". Not tax advice.</p>
     ${r.unnamedChecks.count ? `<p class="warnline">${r.unnamedChecks.count} check${r.unnamedChecks.count === 1 ? '' : 's'} (${fmt(r.unnamedChecks.total)}) in these categories have no payee, so they can't be counted for anyone. <a href="#checks">Key in who they were written to</a></p>` : ''}
     <div class="scroll"><table class="report t99">
-      <thead><tr><th>Paid to</th><th></th><th class="num">Services</th><th class="num">Rent</th><th class="num">By card</th><th>Needs a 1099?</th><th>W-9</th></tr></thead>
+      <thead><tr><th>Paid to</th><th></th><th class="num">Check, Zelle, bank</th><th class="num">Rent</th><th class="num">By app</th><th class="num">By card</th><th>Needs a 1099?</th><th>W-9</th></tr></thead>
       <tbody>${r.vendors.map(v => `<tr data-key="${esc(v.key)}" class="${v.needs ? 'need' : ''}">
-        <th scope="row">${esc(v.name)}<div class="sub">${esc(v.categories.join(', '))} · ${v.count} payment${v.count === 1 ? '' : 's'}</div></th>
+        <th scope="row">${esc(v.name)}<div class="sub">${esc(v.methods.join(', '))} · ${esc(v.categories.join(', '))} · ${v.count} payment${v.count === 1 ? '' : 's'}</div></th>
         <td>${v.needs ? `<span class="state overdue">${v.forms.join(' + ')}</span>` : v.status === 'exempt' ? '<span class="hint">Not needed</span>' : `<span class="hint">Under ${limit}</span>`}</td>
         <td class="num">${v.nec ? fmt(v.nec) : '<span class="hint">–</span>'}</td><td class="num">${v.misc ? fmt(v.misc) : '<span class="hint">–</span>'}</td>
+        <td class="num">${v.app ? fmt(v.app) : '<span class="hint">–</span>'}</td>
         <td class="num">${v.card ? fmt(v.card) : '<span class="hint">–</span>'}</td>
         <td>${edit ? `<select data-status aria-label="Needs a 1099?">
             <option value="auto"${v.status === 'auto' ? ' selected' : ''}>Ledger decides</option>
             <option value="exempt"${v.status === 'exempt' ? ' selected' : ''}>Not needed (corporation)</option>
             <option value="track"${v.status === 'track' ? ' selected' : ''}>Count all their payments</option></select>` : esc({ auto: 'Ledger decides', exempt: 'Not needed', track: 'Count all payments' }[v.status])}</td>
         <td>${edit ? `<label class="w9"><input type="checkbox" data-w9${v.w9 ? ' checked' : ''}> Received</label>` : v.w9 ? 'Received' : '<span class="hint">No</span>'}</td>
-      </tr>`).join('') || `<tr><td colspan="7" class="hint">No payments to contractors, lawyers, repair companies or landlords in ${r.year}.</td></tr>`}</tbody>
+      </tr>`).join('') || `<tr><td colspan="8" class="hint">No checks, Zelle or app payments, and no payments to contractors, lawyers, repair companies or landlords in ${r.year}.</td></tr>`}</tbody>
     </table></div>`;
   const save = async (tr, body) => {
     try { await api(B('/vendors'), { json: { key: tr.dataset.key, ...body } }); await Promise.all([t99(el), ready(el)]); } catch (e) { toast(e.message); }
