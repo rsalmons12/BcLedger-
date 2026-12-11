@@ -52,6 +52,9 @@ export function render(el, opts) {
   const crew = data.contractors || [];
   // Your contractors first, then everyone a check has been written to.
   const payees = [...new Set([...crew.map(c => c.name), ...[...new Set(named.map(t => t.payee))].sort()])];
+  const payBox = (t, cat, blank, holder = 'Pay to (optional)') => `<div class="rvcheck"><input class="rvpayee" list="rvpayees" placeholder="${holder}" aria-label="Pay to" value="${esc(contractors.find(crew, t.payee)?.name || t.payee || '')}">
+            <select class="rvcat" aria-label="Category">${opts.catOptions(cat || '', blank)}</select>
+            <button class="btn sm" data-act="paid">Save</button></div>`;
   const sel = (t, blank) => `<select class="rvcat" aria-label="Category">${opts.catOptions(blank ? '' : t.category, blank)}</select>`;
   const more = (list, cat) => list.length > SHOW ? `<p class="hint">${list.length - SHOW} more. ${cat ? `<a href="#" data-showcat="${esc(cat)}">See them all in the list below</a>` : ''}</p>` : '';
 
@@ -65,9 +68,7 @@ export function render(el, opts) {
         ? `<div class="rvcheck"><input class="rvpayee" list="rvpayees" placeholder="Pay to" aria-label="Pay to" value="${esc(s?.payee || '')}">
             <select class="rvcat" aria-label="Category">${opts.catOptions(s?.category || '', 'Let Ledger pick')}</select>
             <button class="btn sm" data-act="name">Save</button></div>`
-        : `<div class="rvcheck"><input class="rvpayee" list="rvpayees" placeholder="Paid to (optional)" aria-label="Paid to" value="${esc(contractors.find(crew, t.payee)?.name || t.payee || '')}">
-            <select class="rvcat" aria-label="Category">${opts.catOptions('', 'Pick a category')}</select>
-            <button class="btn sm" data-act="paid">Save</button></div>`}</td></tr>`;
+        : payBox(t, '', 'Pick a category')}</td></tr>`;
   }).join('');
 
   const cardRows = g.card.slice(0, SHOW).map(t => {
@@ -79,16 +80,16 @@ export function render(el, opts) {
       <td class="num amt${t.amount > 0 ? ' pos' : ''}">${fmt(t.amount)}</td><td>${edit ? sel(t) : ''}</td></tr>`;
   }).join('');
 
-  const pickRows = list => list.slice(0, SHOW).map(t => `<tr data-id="${esc(t.id)}"><td class="dt">${niceDate(t.date)}</td>
-    <td>${esc(t.description)}<span class="meta">${esc(t.account)}</span></td><td class="num amt${t.amount > 0 ? ' pos' : ''}">${fmt(t.amount)}</td>
-    <td>${edit ? sel(t, t.category === 'Uncategorized' ? 'Pick a category' : undefined) : esc(t.category)}</td></tr>`).join('');
+  const pickRows = (list, withPayee) => list.slice(0, SHOW).map(t => `<tr data-id="${esc(t.id)}"><td class="dt">${niceDate(t.date)}</td>
+    <td>${esc(t.description)}<span class="meta">${esc(t.account)}${t.payee ? ` · to <b>${esc(t.payee)}</b>` : ''}</span></td><td class="num amt${t.amount > 0 ? ' pos' : ''}">${fmt(t.amount)}</td>
+    <td>${!edit ? esc(t.category) : withPayee && t.amount < 0 ? payBox(t, '', 'Pick a category') : sel(t, t.category === 'Uncategorized' ? 'Pick a category' : undefined)}</td></tr>`).join('');
 
   const known = t => t.guess && !['Uncategorized', REVIEW, LARGE].includes(t.guess) ? t.guess : null;
   const largeRows = g.large.slice(0, SHOW).map(t => `<tr data-id="${esc(t.id)}"><td class="dt">${niceDate(t.date)}</td>
     <td>${esc(t.description)}<span class="meta">${esc(t.account)}${known(t) ? ` · Ledger's guess: <b>${esc(known(t))}</b>` : ''}</span></td>
     <td class="num amt">${fmt(t.amount)}</td>
-    <td>${edit ? `<div class="rvlarge">${known(t) ? `<button class="btn sm" data-yes="${esc(known(t))}">Yes, ${esc(known(t))}</button>` : ''}
-      <select class="rvcat" aria-label="Category">${opts.catOptions('', known(t) ? 'Or pick another' : 'Pick a category')}</select></div>` : ''}</td></tr>`).join('');
+    <td>${edit ? `${known(t) ? `<button class="btn sm rvyes" data-yes="${esc(known(t))}">Yes, ${esc(known(t))}</button>` : ''}
+      ${payBox(t, '', known(t) ? 'Or pick another' : 'Pick a category', 'Pay to: who got it?')}` : ''}</td></tr>`).join('');
   const guessed = g.large.filter(known);
 
   const section = (key, title, sub, rows, list, extra = '') => list.length ? `
@@ -101,7 +102,7 @@ export function render(el, opts) {
   el.innerHTML = `
     <div class="ph"><h2>To review</h2><span class="hint">${total} item${total === 1 ? '' : 's'} Ledger wasn't sure about. Everything else is already filed.</span></div>
     <datalist id="rvpayees">${payees.map(p => `<option value="${esc(p)}">`).join('')}</datalist>
-    ${section('large', 'Large items to sort', 'Money out over $5,000. Counted as expenses until you sort them. Equipment, vehicles and property usually get depreciated: tell your CPA about those.', largeRows, g.large,
+    ${section('large', 'Large items to sort', 'Money out over $5,000. Type who it went to and pick a category. Counted as expenses until you sort them. Money you lent goes under Loans to others; equipment, vehicles and property usually get depreciated: tell your CPA about those.', largeRows, g.large,
       edit && guessed.length > 1 ? `<button class="btn sm ghost" data-allguess>Accept all ${guessed.length} guesses</button>` : '')}
     ${section('pay', 'Checks, Zelle &amp; app payments', 'Counted as expenses and on the 1099 list. Pick who it went to: your contractors are at the top of the list, and their kind of work fills in by itself. Ledger remembers each payee next time.', payRows, g.pay,
       `<button class="btn sm ghost" data-crew>${crew.length ? `Your contractors (${crew.length})` : 'Add your contractors'}</button>`)}
@@ -109,7 +110,7 @@ export function render(el, opts) {
       edit ? '<button class="btn sm ghost" data-confirm="card">Looks right</button>' : '')}
     ${section('claude', 'Sorted by Claude', 'Claude filed these. Change any that are wrong; Ledger learns from it.', pickRows(g.claude), g.claude,
       edit ? '<button class="btn sm ghost" data-confirm="claude">Looks right</button>' : '')}
-    ${section('unc', 'Need a category', 'Pick one. Ledger files everything else from the same place the same way, now and on future uploads.', pickRows(g.unc), g.unc)}`;
+    ${section('unc', 'Need a category', 'Pick one, and who it went to if you know. Ledger files everything else from the same place the same way, now and on future uploads.', pickRows(g.unc, true), g.unc)}`;
 
   $('[data-crew]', el)?.addEventListener('click', () => contractors.open(data, opts.reload));
   // Picking one of your contractors fills in their kind of work.
@@ -122,7 +123,7 @@ export function render(el, opts) {
     if (!category) { $('.rvcat', tr).focus(); return toast('Pick a category.'); }
     b.disabled = true;
     try {
-      await api(B('/transactions/' + encodeURIComponent(tr.dataset.id)), { method: 'PATCH', json: { payee, category } });
+      await api(B('/transactions/' + encodeURIComponent(tr.dataset.id)), { method: 'PATCH', json: { payee, category, ...(payee ? { learn: false } : {}) } });
       await opts.reload();
       toast(payee ? `Filed as ${category}, paid to ${payee}. Their next payment files itself.` : `Filed as ${category}.`);
     } catch (e) { toast(e.message); b.disabled = false; }

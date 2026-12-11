@@ -33,7 +33,7 @@ export function find(transactions, imports = []) {
 
 // Account names made from a file name ("11/2026eStmt") rather than a real account.
 const FILLER = /\b(e?stmts?|e?statements?|exports?|downloads?|transactions?|activity|history|jan(uary)?|feb(ruary)?|mar(ch)?|apr(il)?|may|june?|july?|aug(ust)?|sept?(ember)?|oct(ober)?|nov(ember)?|dec(ember)?)\b/gi;
-export const unclear = a => a !== 'Bank account' && !/[a-z]{2,}/i.test(a.replace(/(\d)([a-z])/gi, '$1 $2').replace(FILLER, ' ').replace(/[^a-z]+/gi, ' '));
+export const unclear = a => a !== 'Bank account' && (/\b\d{1,2}[/-]\d{2,4}\b/.test(a) || !/[a-z]{2,}/i.test(a.replace(/(\d)([a-z])/gi, '$1 $2').replace(FILLER, ' ').replace(/[^a-z]+/gi, ' ')));
 
 const sums = list => ({ inn: list.filter(t => t.amount > 0).reduce((s, t) => s + t.amount, 0), out: list.filter(t => t.amount < 0).reduce((s, t) => s - t.amount, 0) });
 
