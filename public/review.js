@@ -2,6 +2,7 @@
 // go through every transaction. Checks and Zelle/app payments to name, credit card
 // payments to confirm (and match to the card statement), Claude's picks, and leftovers.
 import { $, $$, esc, fmt, niceDate, api, toast, B, can } from './lib.js';
+import * as contractors from './contractors.js';
 
 const REVIEW = 'Checks & payments to review', CCP = 'Credit card payments', LARGE = 'Large items to sort';
 const isCard = a => /\b(card|visa|amex|american express|mastercard|master card|discover|credit)\b/i.test(String(a || ''));
@@ -48,7 +49,9 @@ export function render(el, opts) {
   // Earlier named checks, to guess recurring ones (same amount → probably the same payee).
   const named = data.transactions.filter(t => t.check_no && t.payee).sort((a, b) => b.date.localeCompare(a.date));
   const guess = t => named.find(n => Math.abs(n.amount - t.amount) < 0.005);
-  const payees = [...new Set(named.map(t => t.payee))].sort();
+  const crew = data.contractors || [];
+  // Your contractors first, then everyone a check has been written to.
+  const payees = [...new Set([...crew.map(c => c.name), ...[...new Set(named.map(t => t.payee))].sort()])];
   const sel = (t, blank) => `<select class="rvcat" aria-label="Category">${opts.catOptions(blank ? '' : t.category, blank)}</select>`;
   const more = (list, cat) => list.length > SHOW ? `<p class="hint">${list.length - SHOW} more. ${cat ? `<a href="#" data-showcat="${esc(cat)}">See them all in the list below</a>` : ''}</p>` : '';
 
@@ -62,7 +65,9 @@ export function render(el, opts) {
         ? `<div class="rvcheck"><input class="rvpayee" list="rvpayees" placeholder="Pay to" aria-label="Pay to" value="${esc(s?.payee || '')}">
             <select class="rvcat" aria-label="Category">${opts.catOptions(s?.category || '', 'Let Ledger pick')}</select>
             <button class="btn sm" data-act="name">Save</button></div>`
-        : sel(t, 'Pick a category')}</td></tr>`;
+        : `<div class="rvcheck"><input class="rvpayee" list="rvpayees" placeholder="Paid to (optional)" aria-label="Paid to" value="${esc(contractors.find(crew, t.payee)?.name || t.payee || '')}">
+            <select class="rvcat" aria-label="Category">${opts.catOptions('', 'Pick a category')}</select>
+            <button class="btn sm" data-act="paid">Save</button></div>`}</td></tr>`;
   }).join('');
 
   const cardRows = g.card.slice(0, SHOW).map(t => {
@@ -98,16 +103,33 @@ export function render(el, opts) {
     <datalist id="rvpayees">${payees.map(p => `<option value="${esc(p)}">`).join('')}</datalist>
     ${section('large', 'Large items to sort', 'Money out over $5,000. Counted as expenses until you sort them. Equipment, vehicles and property usually get depreciated: tell your CPA about those.', largeRows, g.large,
       edit && guessed.length > 1 ? `<button class="btn sm ghost" data-allguess>Accept all ${guessed.length} guesses</button>` : '')}
-    ${section('pay', 'Checks, Zelle &amp; app payments', 'Counted as expenses and on the 1099 list. Type who a check was made out to and it goes into the check register; Ledger remembers that payee next time.', payRows, g.pay)}
+    ${section('pay', 'Checks, Zelle &amp; app payments', 'Counted as expenses and on the 1099 list. Pick who it went to: your contractors are at the top of the list, and their kind of work fills in by itself. Ledger remembers each payee next time.', payRows, g.pay,
+      `<button class="btn sm ghost" data-crew>${crew.length ? `Your contractors (${crew.length})` : 'Add your contractors'}</button>`)}
     ${section('card', 'Credit card payments', 'Paying off a card moves money between your own accounts, so it isn\'t an expense: the purchases on the card statement are.', cardRows, g.card,
       edit ? '<button class="btn sm ghost" data-confirm="card">Looks right</button>' : '')}
     ${section('claude', 'Sorted by Claude', 'Claude filed these. Change any that are wrong; Ledger learns from it.', pickRows(g.claude), g.claude,
       edit ? '<button class="btn sm ghost" data-confirm="claude">Looks right</button>' : '')}
     ${section('unc', 'Need a category', 'Pick one. Ledger files everything else from the same place the same way, now and on future uploads.', pickRows(g.unc), g.unc)}`;
 
+  $('[data-crew]', el)?.addEventListener('click', () => contractors.open(data, opts.reload));
+  // Picking one of your contractors fills in their kind of work.
+  $$('.rvpayee', el).forEach(i => i.addEventListener('input', () => {
+    const c = contractors.find(crew, i.value), s = $('.rvcat', i.closest('tr'));
+    if (c?.category && [...s.options].some(o => o.value === c.category)) s.value = c.category;
+  }));
+  $$('[data-act="paid"]', el).forEach(b => b.onclick = async () => {
+    const tr = b.closest('tr'), payee = $('.rvpayee', tr).value.trim(), category = $('.rvcat', tr).value;
+    if (!category) { $('.rvcat', tr).focus(); return toast('Pick a category.'); }
+    b.disabled = true;
+    try {
+      await api(B('/transactions/' + encodeURIComponent(tr.dataset.id)), { method: 'PATCH', json: { payee, category } });
+      await opts.reload();
+      toast(payee ? `Filed as ${category}, paid to ${payee}. Their next payment files itself.` : `Filed as ${category}.`);
+    } catch (e) { toast(e.message); b.disabled = false; }
+  });
   $$('.rvcat', el).forEach(s => s.onchange = () => {
     const tr = s.closest('tr');
-    if (tr.dataset.no) return; // checks save with their payee
+    if (tr.dataset.no || $('.rvpayee', tr)) return; // payments save with their payee
     if (s.value) opts.fileTx(tr.dataset.id, s.value);
   });
   $$('[data-act="name"]', el).forEach(b => b.onclick = async () => {

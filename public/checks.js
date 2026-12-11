@@ -1,6 +1,7 @@
 // Check register: write it down when you write the check.
 import { $, $$, esc, fmt, niceDate, api, toast, can, B, today, dialog, closeDialog, catOptions, pickFile, SHEETS } from './lib.js';
 import * as documents from './documents.js';
+import * as contractors from './contractors.js';
 
 let root, opts, show_ = 'all';
 
@@ -11,7 +12,7 @@ export async function show(el, o) {
   const list = reg.checks.filter(c => show_ === 'all' || (show_ === 'open' ? !c.cleared_on && !c.voided : show_ === 'cleared' ? c.cleared_on : c.voided));
   const status = c => c.voided ? '<span class="state void">Void</span>' : c.cleared_on ? `<span class="state paid">Cleared</span><span class="meta">${niceDate(c.cleared_on)}</span>` : '<span class="state sent">Outstanding</span>';
   el.innerHTML = `
-    <div class="viewhead"><h1>Checks</h1><div class="headbtns">${can('write') ? '<button class="btn ghost" id="ckupload">Upload checks from a spreadsheet</button>' : ''}</div></div>
+    <div class="viewhead"><h1>Checks</h1><div class="headbtns"><button class="btn ghost" id="ckcrew">${data.contractors?.length ? `Your contractors (${data.contractors.length})` : 'Add your contractors'}</button>${can('write') ? '<button class="btn ghost" id="ckupload">Upload checks from a spreadsheet</button>' : ''}</div></div>
     ${can('write') ? `<form class="panel checkform" id="ckform">
       <div class="ph"><h2>Write a check</h2><span class="hint">Key it in when you write it. It counts in your reports right away, and clears itself when the bank statement shows it.</span></div>
       <div class="ckgrid">
@@ -23,7 +24,7 @@ export async function show(el, o) {
         <label class="field ckmemo">Memo<input id="ckmemo" placeholder="What it's for"></label>
         <label class="field">Bank account<input id="ckacct" list="ckaccts" value="${esc(reg.accounts[0] || 'Checking')}"></label>
       </div>
-      <datalist id="payees">${[...new Set(reg.checks.map(c => c.payee))].map(p => `<option value="${esc(p)}">`).join('')}</datalist>
+      <datalist id="payees">${[...new Set([...(data.contractors || []).map(c => c.name), ...reg.checks.map(c => c.payee)])].map(p => `<option value="${esc(p)}">`).join('')}</datalist>
       <datalist id="ckaccts">${reg.accounts.map(a => `<option value="${esc(a)}">`).join('')}</datalist>
       <p class="err" id="ckerr" role="alert"></p>
       <div><button class="btn primary">Save check</button></div>
@@ -54,6 +55,7 @@ export async function show(el, o) {
   $('#ckcsv', el).href = B('/checks/export.csv');
   $('#ckxlsx', el).href = B('/checks/export.xlsx');
   $('#ckupload', el)?.addEventListener('click', () => uploadSheet(reg));
+  $('#ckcrew', el)?.addEventListener('click', () => contractors.open(data, () => show(root, opts)));
 
   const form = $('#ckform', el);
   if (form) {
@@ -70,7 +72,11 @@ export async function show(el, o) {
         $('#ckguess', el).textContent = g && g.category !== 'Uncategorized' ? `Will be filed as ${g.category}` : 'Pick a category, or it goes to Uncategorized';
       }, 250);
     };
-    $('#ckpayee', el).oninput = guess;
+    $('#ckpayee', el).oninput = () => {
+      const c = contractors.find(data.contractors, $('#ckpayee', el).value);
+      if (c?.category && [...$('#ckcat', el).options].some(o => o.value === c.category)) $('#ckcat', el).value = c.category;
+      guess();
+    };
     $('#ckmemo', el).oninput = guess;
     $('#ckcat', el).onchange = guess;
     form.onsubmit = async e => {

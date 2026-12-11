@@ -56,6 +56,27 @@ export function ledgerRoutes(pool, loadBook) {
   }
   r.learnPayee = learnPayee;
 
+  // A picture of a check said who it was made out to: put that on the bank line.
+  // Only when nobody has typed a payee yet; a category picked by hand stays.
+  async function nameCheck(bookId, txId, payee, memo) {
+    payee = String(payee || '').trim().slice(0, 120);
+    if (!payee || !txId) return null;
+    const [t] = await all('SELECT id, description, amount::float AS amount, account, category, source, payee, check_no FROM transactions WHERE book_id = $1 AND id = $2', [bookId, txId]);
+    if (!t || t.payee || !(t.amount < 0)) return null;
+    const no = t.check_no || checkNumber(t.description);
+    if (!no) return null;
+    let category = t.category, source = t.source;
+    if (!['manual', 'final'].includes(t.source)) {
+      const [rules, names] = await Promise.all([orderedRules(bookId), categoryNames(bookId)]);
+      let f = fileIt(payee, t.amount, rules, names, t.account);
+      if (f.category === 'Uncategorized' && memo) f = fileIt(`${payee} ${memo}`, t.amount, rules, names, t.account);
+      if (f.category !== 'Uncategorized') ({ category, source } = f);
+    }
+    await pool.query('UPDATE transactions SET payee = $3, check_no = $4, category = $5, source = $6, cleared_on = COALESCE(cleared_on, date) WHERE book_id = $1 AND id = $2', [bookId, t.id, payee, no, category, source]);
+    return { payee, category };
+  }
+  r.nameCheck = nameCheck;
+
   async function learn(bookId, ids, category) {
     if (['Uncategorized', 'Checks & payments to review', LARGE_CAT].includes(category)) return { learned: [], changed: 0 };
     const rows = await all('SELECT description FROM transactions WHERE book_id = $1 AND id = ANY($2::text[])', [bookId, ids]);
@@ -107,12 +128,13 @@ export function ledgerRoutes(pool, loadBook) {
            FROM transactions WHERE book_id = $1 AND NOT voided ORDER BY date DESC, created_at DESC, id`, [id]),
       all('SELECT transaction_id, COUNT(*)::int n FROM attachments WHERE book_id = $1 AND transaction_id IS NOT NULL GROUP BY transaction_id', [id]),
     ]);
+    const contractors = await all('SELECT key, name, category, w9 FROM vendors WHERE book_id = $1 AND listed ORDER BY lower(name)', [id]);
     const files = Object.fromEntries(attachments.map(a => [a.transaction_id, a.n]));
     // Lines skipped as already in the books belong to another statement, so use what was read then.
     for (const i of imports) { i.check = balanceCheck(i.stated, i.skipped && i.read_net !== null ? i.read_net : i.net); delete i.stated; delete i.read_net; delete i.net; }
     const catOf = Object.fromEntries(cats.map(c => [c.name, c]));
     for (const t of transactions) { t.files = files[t.id] || 0; t.wo = writeOff(t, catOf[t.category], req.book.kind); delete t.wo_decision; }
-    res.json({ ai: aiEnabled(), categories: cats, rules, imports, transactions });
+    res.json({ ai: aiEnabled(), categories: cats, rules, imports, transactions, contractors });
   });
 
   // Step 1: read statement files and show what was found.
@@ -177,7 +199,7 @@ export function ledgerRoutes(pool, loadBook) {
   }
 
   async function insertRows(c, bookId, importId, account, rows, rules, names) {
-    const seen = new Map(), cols = { id: [], date: [], description: [], amount: [], category: [], source: [], guess: [] };
+    const seen = new Map(), cols = { id: [], date: [], description: [], amount: [], category: [], source: [], guess: [], payee: [], check_no: [] };
     // Checks keyed in the register that the bank hasn't shown yet.
     const { rows: open } = await c.query(
       'SELECT id, check_no, amount FROM transactions WHERE book_id = $1 AND check_no IS NOT NULL AND cleared_on IS NULL AND NOT voided', [bookId]);
@@ -208,18 +230,23 @@ export function ledgerRoutes(pool, loadBook) {
       seen.set(base, n);
       if (n <= (already.get(`${date}|${amount.toFixed(2)}|${normalize(description)}`) || 0)) { dupes++; continue; }
       const given = x.category && resolveCategory(x.category, names);
-      const f = given ? { category: given, source: 'manual' } : fileIt(description, amount, rules, names, account);
+      // A check whose picture showed who it was made out to.
+      const payee = no && amount < 0 && String(x.payee || '').trim() ? String(x.payee).trim().slice(0, 120) : null;
+      let f = given ? { category: given, source: 'manual' } : null;
+      if (!f && payee) { f = fileIt(payee, amount, rules, names, account); if (f.category === 'Uncategorized') f = null; }
+      f ||= fileIt(description, amount, rules, names, account);
       cols.id.push(crypto.createHash('sha1').update(`${base}#${n}`).digest('hex').slice(0, 20));
       cols.date.push(date); cols.description.push(description); cols.amount.push(amount);
       cols.category.push(f.category); cols.source.push(f.source); cols.guess.push(f.guess || null);
+      cols.payee.push(payee); cols.check_no.push(payee ? no : null);
     }
     if (!cols.id.length) return { added: 0, total: dupes, ids: [], cleared, locked };
     const ins = await c.query(
-      `INSERT INTO transactions (book_id, id, import_id, account, date, description, amount, category, source, guess)
-       SELECT $1, v.id, $2, $3, v.d, v.descr, v.amt, v.cat, v.src, v.g
-       FROM unnest($4::text[], $5::date[], $6::text[], $7::numeric[], $8::text[], $9::text[], $10::text[]) AS v(id, d, descr, amt, cat, src, g)
+      `INSERT INTO transactions (book_id, id, import_id, account, date, description, amount, category, source, guess, payee, check_no, cleared_on)
+       SELECT $1, v.id, $2, $3, v.d, v.descr, v.amt, v.cat, v.src, v.g, COALESCE(v.p, ''), v.n, CASE WHEN v.n IS NULL THEN NULL ELSE v.d END
+       FROM unnest($4::text[], $5::date[], $6::text[], $7::numeric[], $8::text[], $9::text[], $10::text[], $11::text[], $12::text[]) AS v(id, d, descr, amt, cat, src, g, p, n)
        ON CONFLICT (book_id, id) DO NOTHING RETURNING id`,
-      [bookId, importId, account, cols.id, cols.date, cols.description, cols.amount, cols.category, cols.source, cols.guess]);
+      [bookId, importId, account, cols.id, cols.date, cols.description, cols.amount, cols.category, cols.source, cols.guess, cols.payee, cols.check_no]);
     return { added: ins.rowCount, total: cols.id.length + dupes, ids: ins.rows.map(x => x.id), cleared, locked };
   }
 
@@ -271,6 +298,12 @@ export function ledgerRoutes(pool, loadBook) {
     const bookId = req.book.id;
     const { category, note } = req.body || {};
     let taught = { learned: [], changed: 0 };
+    // Who a Zelle, Cash App or other payment went to (for the 1099 list).
+    if (req.body?.payee !== undefined) {
+      const payee = String(req.body.payee || '').trim().slice(0, 120);
+      await pool.query('UPDATE transactions SET payee = $3 WHERE book_id = $1 AND id = $2', [bookId, req.params.id, payee]);
+      if (payee && category) await learnPayee(bookId, payee, category);
+    }
     if (category !== undefined) {
       if (!(await categoryNames(bookId)).includes(category)) return res.status(400).json({ error: 'Unknown category' });
       await pool.query("UPDATE transactions SET category = $1, source = 'manual' WHERE book_id = $2 AND id = $3", [category, bookId, req.params.id]);

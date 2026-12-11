@@ -16,7 +16,8 @@ export async function upload(files, { transaction_id, kind } = {}) {
   const r = await api(B('/attachments'), { method: 'POST', body: fd });
   const withMatch = r.uploaded.filter(u => u.matches?.length);
   const read = r.uploaded.filter(u => u.extracted);
-  toast(`Saved ${plural(r.uploaded.length, 'file')}.${read.length ? ` Read ${read.length}.` : ''}${withMatch.length ? ` ${withMatch.length} look${withMatch.length === 1 ? 's' : ''} like a bank transaction.` : ''}`,
+  const named = r.uploaded.filter(u => u.named);
+  toast(`Saved ${plural(r.uploaded.length, 'file')}.${read.length ? ` Read ${read.length}.` : ''}${named.length ? ` Named ${named.length === 1 ? `the check to ${esc(named[0].named.payee)} (${esc(named[0].named.category)})` : `${named.length} checks from their pictures`}.` : ''}${withMatch.length ? ` ${withMatch.length} look${withMatch.length === 1 ? 's' : ''} like a bank transaction.` : ''}`,
     withMatch.length ? [{ label: 'Review', run: () => { location.hash = '#documents'; } }] : []);
   if (root && location.hash === '#documents') await show(root, opts);
   return r;
@@ -95,7 +96,7 @@ async function matchDialog(id, after) {
     <input type="search" id="msearch" placeholder="Search by description or amount" aria-label="Search transactions">
     <ul class="list" id="mresults"></ul>
     <div class="dlgfoot"><button class="btn ghost" data-close>Cancel</button></div>`, { wide: true });
-  const link = async txId => { await api(B(`/attachments/${id}`), { method: 'PATCH', json: { transaction_id: txId } }); closeDialog(); toast('Linked.'); await after(); };
+  const link = async txId => { const r = await api(B(`/attachments/${id}`), { method: 'PATCH', json: { transaction_id: txId } }); closeDialog(); toast(r.named ? `Linked. Check made out to ${r.named.payee}, filed as ${r.named.category}.` : 'Linked.'); await after(); };
   const wire = () => $$('[data-tx]', el).forEach(b => b.onclick = () => link(b.dataset.tx));
   wire();
   $('#msearch', el).oninput = e => {

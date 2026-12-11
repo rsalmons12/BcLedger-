@@ -52,7 +52,7 @@ export function accountantRoutes(pool, reports, ledger) {
     const [rows, settings] = await Promise.all([
       all(`SELECT account, description, payee, check_no, category, -amount::float AS paid FROM transactions
         WHERE book_id = $1 AND date BETWEEN $2 AND $3 AND amount < 0 AND NOT voided`, [bookId, `${year}-01-01`, `${year}-12-31`]),
-      all(`SELECT v.key, v.status, v.w9, (SELECT MAX(a.id) FROM attachments a WHERE a.book_id = v.book_id AND a.vendor_key = v.key) AS w9file
+      all(`SELECT v.key, v.status, v.w9, v.name, (SELECT MAX(a.id) FROM attachments a WHERE a.book_id = v.book_id AND a.vendor_key = v.key) AS w9file
         FROM vendors v WHERE v.book_id = $1`, [bookId]),
     ]);
     const set = Object.fromEntries(settings.map(s => [s.key, s]));
@@ -71,6 +71,7 @@ export function accountantRoutes(pool, reports, ledger) {
       g.methods.add(METHOD[how]);
       if (t.payee && !g.fromPayee) { g.name = t.payee; g.fromPayee = true; }
       if (!g.name || (!g.fromPayee && payeeName(t.description).length < g.name.length)) g.name = payeeName(t.description);
+      if (set[key]?.name) g.name = set[key].name; // the name as you typed it in your contractors
       g.count++;
       g.categories.add(t.category);
       if (how === 'card') g.card = r2(g.card + t.paid);
@@ -152,6 +153,32 @@ export function accountantRoutes(pool, reports, ledger) {
       ON CONFLICT (book_id, key) DO UPDATE SET status = COALESCE($3, vendors.status), w9 = COALESCE($4, vendors.w9), updated_at = now()`,
     [req.book.id, key, status, w9]);
     res.json({ ok: true });
+  });
+
+  // Your contractors: add names once, then pick them while sorting. Each one gets a rule
+  // (their payments file themselves under their kind of work) and is always on the 1099 list.
+  const contractors = bookId => all('SELECT key, name, category, w9 FROM vendors WHERE book_id = $1 AND listed ORDER BY lower(name)', [bookId]);
+  r.get(`${B}/contractors`, async (req, res) => res.json({ contractors: await contractors(req.book.id) }));
+  r.post(`${B}/contractors`, async (req, res) => {
+    const bookId = req.book.id;
+    const names = (Array.isArray(req.body?.names) ? req.body.names : [req.body?.name]).map(n => String(n || '').trim().replace(/\s+/g, ' ').slice(0, 120)).filter(Boolean).slice(0, 500);
+    if (!names.length) return res.status(400).json({ error: 'Type a name.' });
+    const cats = (await all("SELECT name FROM categories WHERE book_id = $1 AND kind = 'spend'", [bookId])).map(c => c.name);
+    const category = cats.includes(req.body?.category) ? req.body.category : cats.includes('Contract labor') ? 'Contract labor' : null;
+    const skipped = [];
+    for (const name of names) {
+      const key = merchantKey(name);
+      if (key.length < 2) { skipped.push(name); continue; }
+      await pool.query(`INSERT INTO vendors (book_id, key, status, name, category, listed) VALUES ($1, $2, 'track', $3, $4, true)
+        ON CONFLICT (book_id, key) DO UPDATE SET status = CASE WHEN vendors.status = 'exempt' THEN 'exempt' ELSE 'track' END, name = $3, category = $4, listed = true, updated_at = now()`,
+      [bookId, key, name, category]);
+      if (category) await ledger.learnPayee(bookId, name, category);
+    }
+    res.json({ contractors: await contractors(bookId), skipped });
+  });
+  r.delete(`${B}/contractors/:key`, async (req, res) => {
+    await pool.query("UPDATE vendors SET listed = false, status = CASE WHEN status = 'track' THEN 'auto' ELSE status END, updated_at = now() WHERE book_id = $1 AND key = $2", [req.book.id, String(req.params.key)]);
+    res.json({ contractors: await contractors(req.book.id) });
   });
 
   // What still needs doing before the books go to the accountant.

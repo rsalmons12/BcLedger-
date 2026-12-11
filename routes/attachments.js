@@ -34,7 +34,7 @@ export function sniff(buf, fallback, filename = '') {
   return 'application/octet-stream';
 }
 
-export function attachmentsRoutes(pool) {
+export function attachmentsRoutes(pool, ledger) {
   const r = Router();
   const B = '/api/b/:bookId';
   const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: MAX, files: 20 } });
@@ -105,7 +105,15 @@ export function attachmentsRoutes(pool) {
          VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) RETURNING id`,
         [bookId, KINDS.includes(kind) ? kind : 'document', filename, mime, f.size, f.buffer, txId, extracted, String(req.body?.note || '').slice(0, 500), req.user.id]);
       const ex = extracted ? { ...extracted, kind } : null;
-      out.push({ id: a.id, filename, kind, extracted, readError, transaction_id: txId, matches: txId ? [] : await suggest(bookId, ex) });
+      let linked = txId, matches = txId ? [] : await suggest(bookId, ex), named = null;
+      // A check whose number and amount match exactly one bank line: attach it there.
+      const sure = matches.filter(m => m.score >= 10);
+      if (!linked && kind === 'check' && sure.length === 1) {
+        linked = sure[0].id; matches = [];
+        await pool.query('UPDATE attachments SET transaction_id = $2 WHERE id = $1', [a.id, linked]);
+      }
+      if (linked && kind === 'check' && extracted?.vendor) named = await ledger?.nameCheck(bookId, linked, extracted.vendor, extracted.memo);
+      out.push({ id: a.id, filename, kind, extracted, readError, transaction_id: linked, autoLinked: linked && !txId, named, matches });
     }
     res.json({ uploaded: out });
   });
@@ -150,6 +158,11 @@ export function attachmentsRoutes(pool) {
       const txId = req.body.transaction_id ? await linkable(bookId, req.body.transaction_id) : null;
       if (req.body.transaction_id && !txId) return res.status(400).json({ error: 'That transaction was not found.' });
       await pool.query('UPDATE attachments SET transaction_id = $2 WHERE id = $1', [id, txId]);
+      const { rows: [x] } = await pool.query('SELECT kind, extracted FROM attachments WHERE id = $1', [id]);
+      if (txId && x.kind === 'check' && x.extracted?.vendor) {
+        const named = await ledger?.nameCheck(bookId, txId, x.extracted.vendor, x.extracted.memo);
+        return res.json({ ok: true, named });
+      }
     }
     if (KINDS.includes(req.body?.kind)) await pool.query('UPDATE attachments SET kind = $2 WHERE id = $1', [id, req.body.kind]);
     if (req.body?.note !== undefined) await pool.query('UPDATE attachments SET note = $2 WHERE id = $1', [id, String(req.body.note).slice(0, 500)]);

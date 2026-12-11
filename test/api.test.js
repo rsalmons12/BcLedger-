@@ -910,3 +910,39 @@ test('Text reader merged-check repair without a kept file', { skip }, async () =
   assert.equal(balanceCheck({ begin: 1000, end: 1250 }, -200).off, 50);
   assert.equal(parsePDFLines(['11/04/2026 1184* -1,200.00 11/16/26 1188 -22700.00']).rows.length, 2);
 });
+
+test('Contractors: add once, pick while sorting, on the 1099 list; payees from check pictures', { skip }, async () => {
+  const c = client();
+  await c('/api/auth/login', { json: { email: 'a@example.com', password: 'correct horse battery' } });
+  const nb = await c('/api/books', { json: { name: 'Crew Co', kind: 'business' } });
+  const B = `/api/b/${nb.data.id}`;
+  const add = await c(`${B}/contractors`, { json: { names: ['John Smith', 'ABC Plumbing LLC'], category: 'Contract labor' } });
+  assert.equal(add.status, 200, JSON.stringify(add.data));
+  assert.deepEqual(add.data.contractors.map(x => x.name), ['ABC Plumbing LLC', 'John Smith']);
+  await c(`${B}/import`, { json: { files: [{ name: 'bank.csv', account: 'Business Checking', rows: [
+    { date: '2026-03-02', description: 'ZELLE PAYMENT TO JOHN SMITH 88812', amount: -2500 },
+    { date: '2026-03-09', description: 'CHECK 222', amount: -950, payee: 'ABC Plumbing' }, // name read from the check's picture
+    { date: '2026-03-12', description: 'CASH APP*JSMITH', amount: -400 },
+    { date: '2026-03-15', description: 'CHECK 223', amount: -700 }] }] } });
+  let d = (await c(`${B}/data`)).data;
+  const by = s => d.transactions.find(t => t.description === s);
+  assert.equal(by('ZELLE PAYMENT TO JOHN SMITH 88812').category, 'Contract labor', 'a contractor files themselves');
+  assert.equal(by('CHECK 222').payee, 'ABC Plumbing');
+  assert.equal(by('CHECK 222').category, 'Contract labor');
+  assert.equal(by('CHECK 223').category, 'Checks & payments to review');
+  assert.equal(d.contractors.length, 2);
+  // Picking a contractor for an app payment while sorting.
+  const app = by('CASH APP*JSMITH');
+  const p = await c(`${B}/transactions/${app.id}`, { method: 'PATCH', json: { payee: 'John Smith', category: 'Contract labor' } });
+  assert.equal(p.status, 200);
+  d = (await c(`${B}/data`)).data;
+  assert.equal(by('CASH APP*JSMITH').payee, 'John Smith');
+  const v = (await c(`${B}/reports/1099?year=2026`)).data;
+  const john = v.vendors.find(x => x.name === 'John Smith');
+  assert.ok(john, JSON.stringify(v.vendors.map(x => x.name)));
+  assert.equal(john.nec, 2500);
+  assert.ok(v.vendors.find(x => x.name === 'ABC Plumbing LLC'), 'shown with the name as typed');
+  // Taking someone off the list.
+  const rm = await c(`${B}/contractors/${encodeURIComponent(add.data.contractors[0].key)}`, { method: 'DELETE' });
+  assert.deepEqual(rm.data.contractors.map(x => x.name), ['John Smith']);
+});
