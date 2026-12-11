@@ -5,10 +5,11 @@ import crypto from 'node:crypto';
 import path from 'node:path';
 import { tx } from '../lib/db.js';
 import { need } from '../lib/access.js';
-import { categorizeFor, merchantKey, normalize, resolveCategory, LARGE, LARGE_CAT } from '../lib/categorize.js';
+import { categorizeFor, merchantKey, normalize, resolveCategory, LARGE, LARGE_CAT, accountFromFile } from '../lib/categorize.js';
 import { parseCSVText, parseRows, parseOFX, parsePDFLines, xlsxToRows, pdfToLines, guessFlip } from '../lib/parse.js';
-import { aiEnabled, extractFromPDF, categorizeWithClaude } from '../lib/ai.js';
+import { aiEnabled, extractFromPDF, categorizeWithClaude, explainWriteOff } from '../lib/ai.js';
 import { sendXLSX } from '../lib/table.js';
+import { writeOff } from '../lib/writeoff.js';
 
 const SOURCES = ['auto', 'rule', 'claude', 'manual'];
 
@@ -21,7 +22,7 @@ const ISO = /^\d{4}-\d{2}-\d{2}$/;
 
 export function ledgerRoutes(pool, loadBook) {
   const r = Router();
-  const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 30 * 1024 * 1024, files: 40 } });
+  const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 30 * 1024 * 1024, files: 100 } });
   const all = async (sql, params) => (await pool.query(sql, params)).rows;
   const B = '/api/b/:bookId';
 
@@ -104,7 +105,8 @@ export function ledgerRoutes(pool, loadBook) {
       all('SELECT transaction_id, COUNT(*)::int n FROM attachments WHERE book_id = $1 AND transaction_id IS NOT NULL GROUP BY transaction_id', [id]),
     ]);
     const files = Object.fromEntries(attachments.map(a => [a.transaction_id, a.n]));
-    for (const t of transactions) t.files = files[t.id] || 0;
+    const catOf = Object.fromEntries(cats.map(c => [c.name, c]));
+    for (const t of transactions) { t.files = files[t.id] || 0; t.wo = writeOff(t, catOf[t.category], req.book.kind); }
     res.json({ ai: aiEnabled(), categories: cats, rules, imports, transactions });
   });
 
@@ -115,11 +117,14 @@ export function ledgerRoutes(pool, loadBook) {
     let mapping = null;
     try { mapping = req.body?.mapping ? JSON.parse(req.body.mapping) : null; } catch { mapping = null; }
     const names = await categoryNames(req.book.id);
+    const known = (await all('SELECT DISTINCT account FROM transactions WHERE book_id = $1', [req.book.id])).map(r => r.account);
     const results = [];
     for (const f of req.files || []) {
       const name = Buffer.from(f.originalname, 'latin1').toString('utf8');
       const ext = path.extname(name).toLowerCase();
-      const account = path.basename(name, ext).replace(/[_-]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 60);
+      // Same account name as one already in the books, whatever its capitals.
+      const guess = accountFromFile(path.basename(name, ext));
+      const account = known.find(k => k.toLowerCase() === guess.toLowerCase()) || guess;
       try {
         let parsed, method, table = null;
         if (ext === '.pdf' || f.mimetype === 'application/pdf') {
@@ -384,15 +389,44 @@ export function ledgerRoutes(pool, loadBook) {
     return { sorted: Math.max(0, todo.length - n), rules: ins.rowCount };
   }
 
+  // All transactions, then one sheet per month (newest 36), each with its write-off hint.
   r.get(`${B}/export.xlsx`, async (req, res) => {
-    const rows = await all(`SELECT date::text, description, amount, category, account, note, check_no, payee FROM transactions
-      WHERE book_id = $1 AND NOT voided ORDER BY date DESC, created_at DESC`, [req.book.id]);
-    await sendXLSX(res, `${req.book.name} transactions.xlsx`, [{
-      name: 'Transactions',
-      columns: [{ header: 'Date', key: 'date', date: true, width: 13 }, { header: 'Description', key: 'description', width: 45 }, { header: 'Amount', key: 'amount', money: true },
-        { header: 'Category', key: 'category', width: 24 }, { header: 'Account', key: 'account', width: 20 }, { header: 'Check #', key: 'check_no', width: 10 }, { header: 'Note', key: 'note', width: 30 }],
-      rows,
-    }]);
+    const [rows, cats] = await Promise.all([
+      all(`SELECT date::text, description, amount, category, guess, account, note, check_no, payee FROM transactions
+        WHERE book_id = $1 AND NOT voided ORDER BY date, created_at`, [req.book.id]),
+      categories(req.book.id),
+    ]);
+    const catOf = Object.fromEntries(cats.map(c => [c.name, c]));
+    for (const t of rows) {
+      t.month = t.date.slice(0, 7);
+      const w = writeOff(t, catOf[t.category], req.book.kind);
+      t.wo = w?.label || ''; t.why = w?.why || '';
+    }
+    const columns = [{ header: 'Date', key: 'date', date: true, width: 13 }, { header: 'Month', key: 'month', width: 9 }, { header: 'Description', key: 'description', width: 42 },
+      { header: 'Amount', key: 'amount', money: true }, { header: 'Category', key: 'category', width: 24 }, { header: 'Write-off?', key: 'wo', width: 17 },
+      { header: 'Why', key: 'why', width: 50 }, { header: 'Account', key: 'account', width: 20 }, { header: 'Check #', key: 'check_no', width: 10 }, { header: 'Note', key: 'note', width: 30 }].filter(c => req.book.kind !== 'personal' || !['wo', 'why'].includes(c.key));
+    const MON = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+    const months = [...new Set(rows.map(t => t.month))].slice(-36);
+    const sheet = (name, list) => {
+      const out = req.book.kind === 'personal' ? columns.filter(c => c.key !== 'wo' && c.key !== 'why') : columns;
+      const inn = list.filter(t => t.amount > 0 && catOf[t.category]?.kind === 'income').reduce((s, t) => s + Number(t.amount), 0);
+      const spent = list.filter(t => (catOf[t.category]?.kind || 'spend') === 'spend').reduce((s, t) => s - Number(t.amount), 0);
+      return { name, columns: out, rows: [...list, {}, { description: 'Money in (income)', amount: Math.round(inn * 100) / 100, _bold: true },
+        { description: 'Money out (expenses)', amount: -Math.round(spent * 100) / 100, _bold: true }] };
+    };
+    await sendXLSX(res, `${req.book.name} transactions.xlsx`, [
+      { name: 'All transactions', columns, rows },
+      ...months.map(m => sheet(`${m} ${MON[+m.slice(5) - 1]}`, rows.filter(t => t.month === m))),
+    ]);
+  });
+
+  // "Is this a write-off?" in Claude's words, for one transaction.
+  r.post(`${B}/ai/writeoff`, async (req, res) => {
+    if (!aiEnabled()) return res.status(400).json({ error: 'Claude is not set up on this server.' });
+    const [t] = await all('SELECT date::text, description, payee, amount, category, note, account FROM transactions WHERE book_id = $1 AND id = $2', [req.book.id, String(req.body?.id || '')]);
+    if (!t) return res.status(404).json({ error: 'Transaction not found.' });
+    try { res.json(await explainWriteOff(t)); }
+    catch (e) { console.error(e); res.status(502).json({ error: 'Claude request failed. Try again in a minute.' }); }
   });
 
   r.get(`${B}/export.csv`, async (req, res) => {

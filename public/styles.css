@@ -364,3 +364,36 @@ table.rawtable{font-size:13px;border-collapse:collapse}
 @media (max-width:700px){.rvtable td:last-child{width:auto}.rvtable tr{display:grid;grid-template-columns:auto 1fr auto}.rvtable td:last-child{grid-column:1/-1;border-top:0}.rvcheck{grid-template-columns:1fr 1fr auto}}
 
 .rvlarge{display:grid;grid-template-columns:auto 1fr;gap:6px}.rvlarge:has(>select:only-child){grid-template-columns:1fr}
+/* write-off labels */
+.wo{all:unset;display:inline-block;margin-left:6px;font-size:12px;font-weight:700;padding:2px 7px;border-radius:4px;border:1px solid var(--line);white-space:nowrap;cursor:default}
+button.wo{cursor:pointer}button.wo:hover{border-color:var(--ink)}button.wo:focus-visible{outline:2px solid var(--ink)}
+.wo-yes{color:var(--good);border-color:var(--good)}
+.wo-half{color:var(--good);border-style:dashed;border-color:var(--good)}
+.wo-no{color:var(--red);border-color:var(--red)}
+.wo-personal,.wo-maybe{background:var(--redsoft);border-color:transparent}
+.wo-sort{color:var(--mute)}
+td.cat .wo{margin:4px 0 0;display:block;width:max-content}
+.wolist .why{font-size:14px;color:var(--mute);max-width:32em}
+.askc{display:flex;flex-direction:column;gap:8px;align-items:flex-start}
+/* month by month */
+.months .panel{gap:10px}
+.mm th[scope=row]{font-weight:600}
+.mm tbody tr.has{cursor:pointer}.mm tbody tr.has:hover,.mm tbody tr.has:focus-visible{background:var(--bg);outline:none}
+.mm tr.none th{color:var(--mute)}
+.mm .acc{text-align:center;font-size:14px}
+.mm .neg{color:var(--red)}
+.mm tfoot th,.mm tfoot td{font-weight:800;border-top:2px solid var(--ink)}
+.ok{color:var(--good);font-weight:700}
+.todo{color:var(--red);font-weight:700}
+.miss{color:var(--red);font-weight:700;font-size:13px}
+/* upload coverage */
+.cover{display:flex;flex-direction:column;gap:8px;margin-bottom:14px}
+.cover p{margin:0}
+.grid th small{display:block;font-weight:400;color:var(--mute);font-size:11px}
+.grid td,.grid th{padding:4px 6px}
+details.ifile>summary{cursor:pointer;list-style:none}
+details.ifile>summary::-webkit-details-marker{display:none}
+details.ifile>summary::before{content:"▸ ";color:var(--mute)}details.ifile[open]>summary::before{content:"▾ "}
+.errtag{color:var(--red)}
+details.ifile>summary.h{display:block}details.ifile>summary.h span{margin-left:8px}details.ifile:not([open]){padding:10px 14px}
+.wolist td.why{white-space:normal;min-width:20em}

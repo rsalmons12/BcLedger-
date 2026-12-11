@@ -4,6 +4,7 @@ import { merchantKey, payeeName, normalize, ZELLE, PAY_APP } from '../lib/catego
 import { sendXLSX } from '../lib/table.js';
 import { checkNumber, sendCSV } from './ledger.js';
 import { invoiceStatus } from './invoices.js';
+import { writeOff, WRITEOFF_LABELS } from '../lib/writeoff.js';
 
 const B = '/api/b/:bookId';
 const r2 = n => Math.round(n * 100) / 100;
@@ -97,6 +98,37 @@ export function accountantRoutes(pool, reports) {
   const sheet1099 = (rep, rows, cols) => ({ name: `1099s ${rep.year}`, rows,
     columns: cols.map(([header, key, width]) => ({ header, key, width, money: ['nec', 'misc', 'app', 'card'].includes(key) })) });
 
+  // What could be written off this year, and what needs a second look.
+  async function writeOffs(book, year) {
+    const [rows, cats] = await Promise.all([
+      all(`SELECT id, date::text, description, payee, amount::float, category, guess, account, note FROM transactions
+        WHERE book_id = $1 AND date BETWEEN $2 AND $3 AND NOT voided AND amount < 0 ORDER BY date`, [book.id, `${year}-01-01`, `${year}-12-31`]),
+      all('SELECT name, kind, tax_line FROM categories WHERE book_id = $1', [book.id]),
+    ]);
+    const catOf = Object.fromEntries(cats.map(c => [c.name, c]));
+    const totals = {}, check = [];
+    for (const t of rows) {
+      const w = writeOff(t, catOf[t.category], book.kind);
+      if (!w) continue;
+      totals[w.k] ??= { k: w.k, label: w.label, count: 0, total: 0 };
+      totals[w.k].count++; totals[w.k].total = r2(totals[w.k].total - t.amount);
+      if (['maybe', 'personal', 'no', 'sort'].includes(w.k)) check.push({ ...t, wo: w });
+    }
+    const half = totals.half?.total || 0;
+    return { year, totals: Object.values(totals), deductible: r2((totals.yes?.total || 0) + half / 2), check: check.sort((a, b) => a.amount - b.amount) };
+  }
+
+  r.get(`${B}/reports/writeoffs`, async (req, res) => {
+    const rep = await writeOffs(req.book, yearOf(req.query.year));
+    if (req.query.format === 'xlsx') {
+      return sendXLSX(res, `${req.book.name} write-offs ${rep.year}.xlsx`, [{ name: `To check ${rep.year}`,
+        rows: rep.check.map(t => ({ ...t, label: t.wo.label, why: t.wo.why })),
+        columns: [['Date', 'date', 13], ['Description', 'description', 40], ['Amount', 'amount', 14], ['Category', 'category', 22], ['Write-off?', 'label', 17], ['Why', 'why', 60], ['Note', 'note', 30]]
+          .map(([header, key, width]) => ({ header, key, width, money: key === 'amount', date: key === 'date' })) }]);
+    }
+    res.json({ ...rep, check: rep.check.slice(0, 300), checkCount: rep.check.length, labels: WRITEOFF_LABELS });
+  });
+
   // Mark a payee as needing a 1099 (track), not needing one (exempt), and whether the W-9 is in.
   r.post(`${B}/vendors`, async (req, res) => {
     const key = String(req.body?.key || '').trim().slice(0, 80);
@@ -171,7 +203,7 @@ export function accountantRoutes(pool, reports) {
     const bookId = req.book.id, from = `${year}-01-01`, to = `${year}-12-31`;
     const [ready, pnl, tax, v, txs, checks, invoices, files, cats] = await Promise.all([
       readiness(bookId, year), reports.pnl(bookId, from, to, 'month'), reports.taxSummary(bookId, year), vendors1099(bookId, year),
-      all(`SELECT t.date::text, t.description, t.payee, t.amount::float, t.category, t.account, t.check_no, t.note,
+      all(`SELECT t.date::text, t.description, t.payee, t.amount::float, t.category, t.guess, t.account, t.check_no, t.note,
           (SELECT string_agg(a.filename, ', ') FROM attachments a WHERE a.book_id = t.book_id AND a.transaction_id = t.id) AS receipt
         FROM transactions t WHERE t.book_id = $1 AND t.date BETWEEN $2 AND $3 AND NOT t.voided ORDER BY t.date, t.created_at`, [bookId, from, to]),
       all(`SELECT check_no, date::text, payee, -amount::float AS amount, category, note, account, cleared_on::text AS cleared,
@@ -186,9 +218,12 @@ export function accountantRoutes(pool, reports) {
         FROM attachments a LEFT JOIN transactions t ON t.book_id = a.book_id AND t.id = a.transaction_id
         WHERE a.book_id = $1 AND (t.date BETWEEN $2 AND $3 OR (t.id IS NULL AND EXTRACT(YEAR FROM a.created_at) = $4))
         ORDER BY COALESCE(t.date, a.created_at::date)`, [bookId, from, to, Number(year)]),
-      all('SELECT name, tax_line FROM categories WHERE book_id = $1', [bookId]),
+      all('SELECT name, kind, tax_line FROM categories WHERE book_id = $1', [bookId]),
     ]);
     const taxLine = Object.fromEntries(cats.map(c => [c.name, c.tax_line]));
+    const catOf = Object.fromEntries(cats.map(c => [c.name, c]));
+    for (const t of txs) { const w = writeOff(t, catOf[t.category], req.book.kind); t.month = t.date.slice(0, 7); t.wo = w?.label || ''; t.why = w?.why || ''; }
+    const toCheck = txs.filter(t => ['Ask your CPA', 'Could be personal', 'Not a write-off', 'Sort first'].includes(t.wo) && t.amount < 0);
     const b = req.book;
     const months = pnl.periods;
     const pl = (label, values, bold) => ({ label, _bold: bold, ...Object.fromEntries([...months, 'total'].map(k => [k, values[k] ?? 0])) });
@@ -204,7 +239,7 @@ export function accountantRoutes(pool, reports) {
           { a: 'Checklist', _bold: true }, ...ready.items.map(i => ({ a: `${i.ok ? 'Done' : i.info ? 'Note' : 'To do'}: ${i.title}`, b: i.detail })), {},
           { a: 'Sheets in this file', _bold: true },
           ...[['Profit & loss', 'Income and expenses by month'], ['Schedule C', 'Totals by tax form line'], ['Transactions', `Every transaction in ${year}, with category and receipt`],
-            ['Uncategorized', 'Transactions still to sort'], ['Checks', 'Check register, including checks not yet cashed'], ['Invoices', 'Invoices and what was paid by Dec 31'],
+            ['Uncategorized', 'Transactions still to sort'], ['Write-offs to check', 'Items that may not be deductible, or need your CPA (equipment, loans, income tax, personal-looking)'], ['Checks', 'Check register, including checks not yet cashed'], ['Invoices', 'Invoices and what was paid by Dec 31'],
             ['1099s', 'Payees who may need a 1099-NEC or 1099-MISC'], ['Receipts', 'Receipt and document files']].map(([a, d]) => ({ a, b: d })),
         ] },
       { name: 'Profit & loss', columns: [{ header: `${b.name}: ${year}`, key: 'label', width: 30 }, ...months.map(k => ({ header: MON[+k.slice(5) - 1], key: k, money: true, width: 12 })), { header: 'Total', key: 'total', money: true }],
@@ -215,7 +250,8 @@ export function accountantRoutes(pool, reports) {
         rows: [...tax.lines.map(l => ({ line: l.line, cats: l.categories.join(', '), amount: l.amount, deductible: l.kind === 'income' ? null : l.deductible })), {},
           { line: 'Gross income', amount: tax.grossIncome, _bold: true }, { line: 'Deductions', deductible: tax.deductions, _bold: true }, { line: 'Net profit', amount: tax.netProfit, _bold: true }] },
       txSheet('Transactions', txs, taxLine),
-      txSheet('Uncategorized', txs.filter(t => t.category === 'Uncategorized'), taxLine),
+      txSheet('Uncategorized', txs.filter(t => ['Uncategorized', 'Checks & payments to review', 'Large items to sort'].includes(t.category)), taxLine),
+      txSheet('Write-offs to check', toCheck, taxLine),
       { name: 'Checks', rows: checks, columns: [['Check #', 'check_no', 10], ['Date', 'date', 13], ['Pay to', 'payee', 30], ['Amount', 'amount', 14], ['Category', 'category', 24],
         ['Memo', 'note', 28], ['Account', 'account', 16], ['Status', 'status', 13], ['Cleared', 'cleared', 13]].map(([header, key, width]) => ({ header, key, width, money: key === 'amount', date: key === 'date' || key === 'cleared' })) },
       { name: 'Invoices', rows: [...invoices.map(i => ({ ...i, balance: r2(i.total - i.paid), state: STATE[invoiceStatus(i, i.total, i.paid)] })), {},
@@ -235,8 +271,8 @@ export function accountantRoutes(pool, reports) {
   }
 
   const txSheet = (name, rows, taxLine) => ({ name, rows: rows.map(t => ({ ...t, line: taxLine[t.category] || '' })),
-    columns: [['Date', 'date', 13], ['Description', 'description', 42], ['Pay to', 'payee', 22], ['Amount', 'amount', 14], ['Category', 'category', 24], ['Tax line', 'line', 30],
-      ['Account', 'account', 18], ['Check #', 'check_no', 9], ['Note', 'note', 24], ['Receipt', 'receipt', 26]].map(([header, key, width]) => ({ header, key, width, money: key === 'amount', date: key === 'date' })) });
+    columns: [['Date', 'date', 13], ['Month', 'month', 9], ['Description', 'description', 42], ['Pay to', 'payee', 22], ['Amount', 'amount', 14], ['Category', 'category', 24], ['Tax line', 'line', 30],
+      ['Write-off?', 'wo', 17], ['Why', 'why', 50], ['Account', 'account', 18], ['Check #', 'check_no', 9], ['Note', 'note', 24], ['Receipt', 'receipt', 26]].map(([header, key, width]) => ({ header, key, width, money: key === 'amount', date: key === 'date' })) });
 
   return r;
 }

@@ -41,6 +41,10 @@ export async function show(el, opts = {}) {
       <p class="hint">For the tax year chosen above. A starting point for you or your accountant. Meals count at 50%. Not tax advice.</p>
       <div id="tax"></div>
     </div>
+    <div class="panel" id="sec-writeoffs">
+      <div class="ph"><h2>Write-offs</h2><span class="dl"><a class="btn ghost" id="woxlsx">Excel</a></span></div>
+      <div id="wo"></div>
+    </div>
     <div class="panel" id="sec-1099">
       <div class="ph"><h2>1099s for contractors</h2><span class="dl"><a class="btn ghost" id="t99xlsx">Excel</a><a class="btn ghost" id="t99csv">CSV</a></span></div>
       <div id="t99"></div>
@@ -53,15 +57,16 @@ export async function show(el, opts = {}) {
     $('#taxxlsx', el).href = B(`/reports/tax?year=${st.year}&format=xlsx`);
     $('#t99xlsx', el).href = B(`/reports/1099?year=${st.year}&format=xlsx`);
     $('#t99csv', el).href = B(`/reports/1099?year=${st.year}&format=csv`);
+    $('#woxlsx', el).href = B(`/reports/writeoffs?year=${st.year}&format=xlsx`);
     $('#yepkg', el).href = B(`/reports/year-end?year=${st.year}&format=xlsx`);
   };
   $('#rpreset', el).onchange = e => { st.preset = e.target.value; if (PRESETS[st.preset]) [st.from, st.to] = PRESETS[st.preset]; sync(); pnl(el); };
   $('#rfrom', el).onchange = e => { st.from = e.target.value; st.preset = 'Custom'; $('#rpreset', el).value = 'Custom'; sync(); pnl(el); };
   $('#rto', el).onchange = e => { st.to = e.target.value; st.preset = 'Custom'; $('#rpreset', el).value = 'Custom'; sync(); pnl(el); };
   $('#rby', el).onchange = e => { st.by = e.target.value; sync(); pnl(el); };
-  $('#tyear', el).onchange = e => { st.year = e.target.value; sync(); tax(el); ready(el); t99(el); };
+  $('#tyear', el).onchange = e => { st.year = e.target.value; sync(); tax(el); ready(el); wo(el); t99(el); };
   sync();
-  await Promise.all([pnl(el), tax(el), ready(el), t99(el)]);
+  await Promise.all([pnl(el), tax(el), ready(el), wo(el), t99(el)]);
   if (opts.sub) $(`#sec-${opts.sub}`, el)?.scrollIntoView({ block: 'start' });
 }
 
@@ -114,6 +119,30 @@ async function ready(el) {
 }
 
 // Who may need a 1099, and whether their W-9 is in.
+// What could be a write-off this year, and the spending worth a second look.
+const WO_ORDER = ['yes', 'half', 'personal', 'maybe', 'no', 'sort'];
+async function wo(el) {
+  const r = await api(B(`/reports/writeoffs?year=${st.year}`));
+  const by = Object.fromEntries(r.totals.map(t => [t.k, t]));
+  if (!WO_ORDER.some(k => by[k])) {
+    $('#wo', el).innerHTML = `<p class="hint">${r.totals.length ? '' : `No business spending in ${r.year} yet.`}</p>`;
+    $('#woxlsx', el).hidden = true;
+    return;
+  }
+  $('#woxlsx', el).hidden = !r.checkCount;
+  const tile = k => by[k] ? `<div class="kpi${['no', 'personal', 'sort'].includes(k) ? ' out' : ''}"><div class="l">${esc(by[k].label)}</div><div class="v">${fmt(by[k].total).replace(/\.\d\d$/, '')}</div><div class="d">${by[k].count.toLocaleString()} item${by[k].count === 1 ? '' : 's'}</div></div>` : '';
+  $('#wo', el).innerHTML = `
+    <p class="hint">Every expense in ${r.year} gets a first answer: a write-off, a 50% write-off (meals), could be personal, ask your CPA, or not a write-off (fines, owner draws, donations from a sole proprietor's books).
+      Click a label on the Overview to see why, or ask Claude about that one. A guide for you and your CPA, not tax advice.</p>
+    <div class="kpis"><div class="kpi"><div class="l">Likely deductible</div><div class="v">${fmt(r.deductible).replace(/\.\d\d$/, '')}</div><div class="d">write-offs plus half of meals</div></div>${WO_ORDER.map(tile).join('')}</div>
+    ${r.checkCount ? `<h3>Worth a second look (${r.checkCount.toLocaleString()})</h3>
+    <div class="scroll"><table class="report wolist">
+      <thead><tr><th>Date</th><th>Description</th><th class="num">Amount</th><th>Filed as</th><th>Write-off?</th><th>Why</th></tr></thead>
+      <tbody>${r.check.slice(0, 100).map(t => `<tr><td>${esc(t.date)}</td><td>${esc(t.payee || t.description)}</td><td class="num">${fmt(t.amount)}</td><td>${esc(t.category)}</td>
+        <td><span class="wo wo-${t.wo.k}">${esc(t.wo.label)}</span></td><td class="why">${esc(t.wo.why)}</td></tr>`).join('')}</tbody>
+    </table></div>${r.checkCount > 100 ? `<p class="hint">The biggest 100 are shown. The Excel file has all ${r.checkCount.toLocaleString()}.</p>` : ''}` : '<p class="hint">Nothing needs a second look.</p>'}`;
+}
+
 async function t99(el) {
   const r = await api(B(`/reports/1099?year=${st.year}`));
   const edit = can('write');

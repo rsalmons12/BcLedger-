@@ -59,13 +59,15 @@
 
   <section class="band review" id="review" hidden></section>
 
+  <section class="band months" id="monthsec" hidden></section>
+
   <section class="band charts">
     <div class="panel">
       <div class="ph"><h2>Where it went</h2><span class="hint" id="bucketHint"></span></div>
       <div id="buckets" class="buckets"></div>
     </div>
     <div class="panel">
-      <div class="ph"><h2>Month by month</h2><span class="legend"><i class="sw out"></i>Out <i class="sw in"></i>In</span></div>
+      <div class="ph"><h2>In and out</h2><span class="legend"><i class="sw out"></i>Out <i class="sw in"></i>In</span></div>
       <div class="fig" id="fig"><svg id="chart" role="img" aria-label="Money in and out by month"></svg></div>
     </div>
   </section>
@@ -141,6 +143,7 @@
   <form method="dialog" class="dlg">
     <h2 id="dlgtitle">Check before importing</h2>
     <p class="hint">Money out should be negative. If a card statement shows purchases as positive, tick the flip box.</p>
+    <div id="dlgcover"></div>
     <div id="dlgfiles"></div>
     <div class="dlgfoot">
       <button class="btn ghost" value="cancel">Cancel</button>

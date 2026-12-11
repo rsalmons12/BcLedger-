@@ -6,6 +6,7 @@ import * as documents from './documents.js';
 import * as settings from './settings.js';
 import * as checks from './checks.js';
 import * as review from './review.js';
+import * as months from './months.js';
 
 const short = n => n < 0 ? '−' + short(-n) : Math.abs(n) >= 1000 ? '$' + (n / 1000).toFixed(Math.abs(n) >= 10000 ? 0 : 1).replace(/\.0$/, '') + 'k' : '$' + Math.round(n);
 const prevMonth = k => { let [y, m] = k.split('-').map(Number); m--; if (!m) { m = 12; y--; } return `${y}-${String(m).padStart(2, '0')}`; };
@@ -46,7 +47,7 @@ function render() {
   $('#period').hidden = !has;
   renderPeriod(); renderDropSide();
   if (!has) return;
-  renderSummary(); renderReview(); renderBuckets(); drawChart(); renderFilters(); renderTable(); renderAdmin();
+  renderSummary(); renderReview(); renderMonthTable(); renderBuckets(); drawChart(); renderFilters(); renderTable(); renderAdmin();
 }
 
 function renderPeriod() {
@@ -98,6 +99,11 @@ function renderSummary() {
 function renderReview() {
   review.render($('#review'), { data: S.data, catOptions: (sel, blank) => catOptions(sel, blank), fileTx, reload: load,
     showCategory: c => { S.cat = c; S.period = 'all'; S.lim = 500; render(); $('#txsec').scrollIntoView({ behavior: 'smooth' }); } });
+}
+
+function renderMonthTable() {
+  const year = S.period && S.period !== 'all' ? S.period.slice(0, 4) : '';
+  months.renderMonths($('#monthsec'), { data: S.data, kinds: S.kinds, year, open: m => { S.period = m; S.lim = 200; S.cat = ''; render(); $('#txsec').scrollIntoView({ behavior: 'smooth' }); } });
 }
 
 // File one transaction. Ledger learns the merchant and files the others like it; the toast can take that back.
@@ -199,7 +205,7 @@ function renderTable() {
     <td class="ck">${can('write') ? `<input type="checkbox" class="rowck" ${S.sel.has(t.id) ? 'checked' : ''} aria-label="Select">` : ''}</td>
     <td class="dt">${dfmt(t.date)}</td>
     <td class="desc">${esc(t.description)}<span class="meta">${esc(t.account)}${can('write') ? `<button class="notebtn">${t.note ? 'edit note' : 'add note'}</button><button class="notebtn attach">${t.files ? '' : 'attach receipt'}</button>` : ''}${t.files ? `<button class="notebtn files">${plural(t.files, 'file')}</button>` : ''}</span>${t.note ? `<span class="note">${esc(t.note)}</span>` : ''}</td>
-    <td class="cat">${can('write') ? `<select class="catsel${t.category === 'Uncategorized' ? ' unc' : ''}" aria-label="Category">${catOptions(t.category)}</select>` : `<span class="catro${t.category === 'Uncategorized' ? ' unc' : ''}">${esc(t.category)}</span>`}${SRC[t.source] ? `<span class="src">by ${SRC[t.source]}</span>` : ''}</td>
+    <td class="cat">${can('write') ? `<select class="catsel${t.category === 'Uncategorized' ? ' unc' : ''}" aria-label="Category">${catOptions(t.category)}</select>` : `<span class="catro${t.category === 'Uncategorized' ? ' unc' : ''}">${esc(t.category)}</span>`}${SRC[t.source] ? `<span class="src">by ${SRC[t.source]}</span>` : ''}${months.badge(t)}</td>
     <td class="num amt${t.amount > 0 ? ' pos' : ''}">${t.amount > 0 ? '+' : ''}${fmt(t.amount)}</td></tr>`).join('')
     || `<tr><td colspan="5" class="hint" style="padding:20px 8px">Nothing matches. Try another period or clear the filters.</td></tr>`;
   $('#more').hidden = rows.length <= S.lim;
@@ -229,6 +235,7 @@ $('#tx').addEventListener('change', async e => {
 });
 
 $('#tx').addEventListener('click', async e => {
+  if (e.target.matches('[data-wo]')) return months.explain(byId(e.target.closest('tr[data-id]').dataset.id), { ai: S.data.ai });
   if (!e.target.classList.contains('notebtn')) return;
   const tr = e.target.closest('tr[data-id]'), t = byId(tr.dataset.id);
   if (e.target.classList.contains('files')) return documents.showForTransaction(t, load);
@@ -349,17 +356,37 @@ async function readFiles(all) {
   const files = [...all].filter(f => STATEMENT.test(f.name));
   if (other.length) documents.upload(other, {}).then(() => load()).catch(e => toast(e.message));
   if (!files.length) return;
-  const fd = new FormData();
-  files.forEach(f => fd.append('files', f));
+  // A whole year is often 12 to 50 files: read them a few at a time so one slow PDF
+  // doesn't hold up the rest, and show how far along it is.
   const hasPdf = files.some(f => /\.pdf$/i.test(f.name));
-  S.busy = `Reading ${files.length} file${files.length === 1 ? '' : 's'}${hasPdf && S.data.ai ? ' (Claude is reading the PDFs, this can take a minute)' : ''}…`;
-  renderDropSide();
+  const batches = [];
+  for (let i = 0; i < files.length;) {
+    const n = /\.pdf$/i.test(files[i].name) ? 2 : 4;
+    batches.push(files.slice(i, i + n)); i += n;
+  }
+  const read = [];
+  let done = 0;
+  const say = () => {
+    S.busy = files.length === 1 ? `Reading ${files[0].name}${hasPdf && S.data.ai ? ' (Claude is reading the PDF, this can take a minute)' : ''}…`
+      : `Reading ${Math.min(done + 1, files.length)} of ${files.length} files${hasPdf && S.data.ai ? ' (Claude reads the PDFs, a whole year can take a few minutes)' : ''}…`;
+    renderDropSide();
+  };
+  say();
   try {
-    const r = await api(B('/preview'), { method: 'POST', body: fd });
-    pending = r.files.map((f, i) => ({ ...f, file: files[i] }));
+    for (const batch of batches) {
+      const fd = new FormData();
+      batch.forEach(f => fd.append('files', f));
+      try {
+        const r = await api(B('/preview'), { method: 'POST', body: fd });
+        r.files.forEach((f, i) => read.push({ ...f, file: batch[i] }));
+      } catch (e) {
+        batch.forEach(f => read.push({ name: f.name, file: f, rows: [], error: `Couldn't read this file: ${e.message}` }));
+      }
+      done += batch.length; say();
+    }
+    pending = read.sort((a, b) => (a.rows[0]?.date || '9').localeCompare(b.rows[0]?.date || '9'));
     showImport();
-  } catch (e) { toast(e.message); }
-  finally { S.busy = ''; renderDropSide(); $('#file').value = ''; }
+  } finally { S.busy = ''; renderDropSide(); $('#file').value = ''; }
 }
 
 // Which column is which, for spreadsheets and reports. Each choice re-reads the file.
@@ -394,6 +421,7 @@ async function remap(i, el) {
 }
 
 function showImport(redraw) {
+  const many = pending.length > 4;
   const draw = () => {
     $('#dlgfiles').innerHTML = pending.map((f, i) => {
       const rows = f.rows.map(r => ({ ...r, amount: f.flip ? -r.amount : r.amount }));
@@ -408,12 +436,16 @@ function showImport(redraw) {
         ${withCat.length ? `<div class="hint">${matched.length} of ${withCat.length} rows use the file's own category.${unknown.length ? ` Not one of your categories, so Ledger sorts these itself: ${unknown.slice(0, 6).map(esc).join(', ')}${unknown.length > 6 ? '…' : ''}.` : ''}</div>` : ''}
         <table>${rows.slice(0, 5).map(r => `<tr><td>${esc(r.date)}</td><td>${esc(r.description)}${r.matched ? ` <small class="hint">→ ${esc(r.matched)}</small>` : ''}</td><td>${fmt(r.amount)}</td></tr>`).join('')}</table>
         <div class="hint">${fmt0(out)} going out across this file.</div>`;
+      const head = `${esc(f.name)} <span>${f.method ? esc(f.method) + ' · ' : ''}${rows.length} transactions${dates.length ? ` · ${dates[0]} to ${dates[dates.length - 1]}` : ''}</span>`;
+      // Many files: one line each, opened on click, so the dialog stays short.
+      if (many) return `<details class="ifile" data-i="${i}"${f.error || !f.rows.length || f.open ? ' open' : ''}><summary class="h">${head}${f.error ? ' <b class="errtag">can\'t read</b>' : ''}</summary>${body}${f.columns ? mappingHTML(f) : ''}</details>`;
       return `<div class="ifile" data-i="${i}">
-        <div class="h">${esc(f.name)} <span>${f.method ? esc(f.method) + ' · ' : ''}${rows.length} transactions${dates.length ? ` · ${dates[0]} to ${dates[dates.length - 1]}` : ''}</span></div>
+        <div class="h">${head}</div>
         ${body}
         ${f.columns ? mappingHTML(f) : ''}
       </div>`;
     }).join('');
+    $('#dlgcover').innerHTML = months.uploadGrid(pending);
     const n = pending.filter(f => !f.error).reduce((a, f) => a + f.rows.length, 0);
     $('#dlgok').textContent = `Import ${n.toLocaleString()} transactions`;
     $('#dlgok').disabled = !n;
@@ -421,6 +453,7 @@ function showImport(redraw) {
       const i = +el.dataset.i, f = pending[i];
       el.querySelector('.flip')?.addEventListener('change', e => { f.flip = e.target.checked; draw(); });
       el.querySelector('.acctin')?.addEventListener('input', e => { f.account = e.target.value; });
+      el.querySelector('.acctin')?.addEventListener('change', () => { $('#dlgcover').innerHTML = months.uploadGrid(pending); });
       $$('.mapping [data-k]', el).forEach(c => c.addEventListener('change', () => remap(i, el)));
     });
   };
@@ -435,8 +468,9 @@ $('#importdlg').addEventListener('close', async () => {
   try {
     const r = await api(B('/import'), { json: { files } });
     const added = r.summary.reduce((a, s) => a + s.added, 0), skipped = r.summary.reduce((a, s) => a + s.skipped, 0), cleared = r.summary.reduce((a, s) => a + (s.cleared || 0), 0);
-    const lastMonth = files.flatMap(f => f.rows.map(x => x.date.slice(0, 7))).sort().pop();
-    if (lastMonth && added) S.period = lastMonth;
+    // One month: open it. Several: open the year (or all time if it spans years), and the Month by month table shows each.
+    const ms = [...new Set(files.flatMap(f => f.rows.map(x => x.date.slice(0, 7))))].sort();
+    if (ms.length && added) S.period = ms.length === 1 ? ms[0] : ms[0].slice(0, 4) === ms[ms.length - 1].slice(0, 4) ? ms[0].slice(0, 4) : 'all';
     await load();
     const todo = review.count(S.data);
     const ids = r.summary.map(s => s.importId).filter(Boolean);

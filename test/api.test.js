@@ -328,7 +328,7 @@ test('any report, with its own categories and a column picker', { skip }, async 
 
   const imp = await a(`${B}/import`, { json: { files: [{ ...prev, flip: true }] } });
   assert.equal(imp.data.summary[0].added, 3);
-  const tx = (await a(`${B}/data`)).data.transactions.filter(t => t.account === 'April expenses');
+  const tx = (await a(`${B}/data`)).data.transactions.filter(t => t.account === 'expenses');
   assert.equal(tx.find(t => /Staples/.test(t.description)).category, 'Office expense');
   assert.equal(tx.find(t => /Staples/.test(t.description)).amount, -45.1);
 });
@@ -464,7 +464,7 @@ test('1099s and the year-end package', { skip }, async () => {
   assert.equal(pkg.status, 200);
   const { default: ExcelJS } = await import('exceljs');
   const wb = new ExcelJS.Workbook(); await wb.xlsx.load(pkg.buf);
-  assert.deepEqual(wb.worksheets.map(w => w.name), ['Summary', 'Profit & loss', 'Schedule C', 'Transactions', 'Uncategorized', 'Checks', 'Invoices', '1099s', 'Receipts']);
+  assert.deepEqual(wb.worksheets.map(w => w.name), ['Summary', 'Profit & loss', 'Schedule C', 'Transactions', 'Uncategorized', 'Write-offs to check', 'Checks', 'Invoices', '1099s', 'Receipts']);
   assert.equal(wb.getWorksheet('Transactions').actualRowCount, 9);
   assert.match(String(wb.getWorksheet('1099s').getRow(2).getCell(1).value), /Joe Electric|Handy Andy/i);
 
@@ -598,4 +598,58 @@ test('money out over $5,000 waits in Large items to sort, with a guess', { skip 
   await upload('Date,Description,Amount\n2026-07-03,ACME MACHINERY,-12000\n');
   tx = (await a(`${B}/data`)).data.transactions;
   assert.equal(tx.find(t => t.date === '2026-07-03').category, 'Repairs & maintenance');
+});
+
+test('a whole year: write-off hints, the write-off report and one Excel sheet per month', { skip }, async () => {
+  const a = S.a;
+  await a('/api/books', { json: { name: 'Year Co' } });
+  const B = `/api/b/${(await a('/api/me')).data.books.find(b => b.name === 'Year Co').id}`;
+  const rows = ['Date,Description,Amount'];
+  for (let m = 1; m <= 12; m++) {
+    const d = `2025-${String(m).padStart(2, '0')}`;
+    rows.push(`${d}-03,STAPLES 0042,-120`, `${d}-09,CHIPOTLE 1123,-40`, `${d}-15,Customer deposit,3000`);
+  }
+  rows.push('2025-04-15,IRS USATAXPYMT,-2500', '2025-05-20,CITY PARKING TICKET,-75', '2025-06-02,WHOLE FOODS MARKET,-210', '2025-08-11,STAPLES DELL LAPTOP,-3200');
+  const form = new FormData(); form.append('files', new Blob([rows.join('\n')]), 'operating checking.csv');
+  const files = (await a(`${B}/preview`, { form })).data.files;
+  await a(`${B}/import`, { json: { files } });
+
+  const tx = (await a(`${B}/data`)).data.transactions;
+  const wo = d => tx.find(t => t.description === d).wo.k;
+  assert.equal(wo('STAPLES 0042'), 'yes');
+  assert.equal(wo('CHIPOTLE 1123'), 'half', 'meals are 50%');
+  assert.equal(wo('Customer deposit'), 'income');
+  assert.equal(wo('IRS USATAXPYMT'), 'maybe', 'income tax is not a business expense');
+  assert.equal(wo('CITY PARKING TICKET'), 'no', 'fines are never deductible');
+  assert.equal(wo('WHOLE FOODS MARKET'), 'personal');
+  assert.equal(wo('STAPLES DELL LAPTOP'), 'maybe', 'equipment may be depreciated');
+  assert.ok(tx.every(t => t.wo.why), 'every hint says why');
+
+  const rep = (await a(`${B}/reports/writeoffs?year=2025`)).data;
+  const total = k => rep.totals.find(t => t.k === k)?.total || 0;
+  assert.equal(total('yes'), 1440);
+  assert.equal(total('half'), 480);
+  assert.equal(rep.deductible, 1440 + 240);
+  assert.deepEqual(rep.check.map(t => t.description).sort(), ['CITY PARKING TICKET', 'IRS USATAXPYMT', 'STAPLES DELL LAPTOP', 'WHOLE FOODS MARKET']);
+  assert.equal((await a(`${B}/reports/writeoffs?year=2025&format=xlsx`)).status, 200);
+
+  const x = await a(`${B}/export.xlsx`);
+  const { default: ExcelJS } = await import('exceljs');
+  const wb = new ExcelJS.Workbook(); await wb.xlsx.load(x.buf);
+  assert.equal(wb.worksheets.length, 13, 'all transactions plus one sheet per month');
+  assert.equal(wb.worksheets[1].name, '2025-01 Jan');
+  const jan = wb.worksheets[1];
+  const head = jan.getRow(1).values;
+  assert.ok(head.includes('Write-off?') && head.includes('Why'));
+  assert.equal(jan.rowCount, 1 + 3 + 3, 'header, 3 transactions, a blank and two total rows');
+
+  // Monthly files of one account land in one account.
+  const { accountFromFile } = await import('../lib/categorize.js');
+  for (const n of ['checking 2026-01', 'Chase_Statement_Jan_2026', 'Wells Fargo Business Checking - March 2026']) assert.doesNotMatch(accountFromFile(n), /\d{4}|jan|march|statement/i, n);
+  const f2 = new FormData(); f2.append('files', new Blob([rows.slice(0, 3).join('\n')]), 'Operating Checking 2025-02.csv');
+  assert.equal((await a(`${B}/preview`, { form: f2 })).data.files[0].account, 'operating checking', 'matches the account already in the books');
+
+  // Personal books don't get write-off hints.
+  const P = `/api/b/${(await a('/api/me')).data.books.find(b => b.kind === 'personal')?.id}`;
+  if (!P.endsWith('undefined')) assert.ok((await a(`${P}/data`)).data.transactions.every(t => !t.wo));
 });
