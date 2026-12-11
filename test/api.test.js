@@ -1023,3 +1023,33 @@ test('Undo and History: any change can be put back, and redone', { skip }, async
   assert.equal((await c(`${B}/data`)).data.transactions.length, 0);
   assert.equal((await c(`${B}/history/${imp.data._change.id}/undo`, { method: 'POST' })).status, 409, 'only once');
 });
+
+test('Charitable donations: their own bucket, not a Schedule C expense, listed for the CPA', { skip }, async () => {
+  const c = client();
+  await c('/api/auth/login', { json: { email: 'a@example.com', password: 'correct horse battery' } });
+  const nb = await c('/api/books', { json: { name: 'Giving Co', kind: 'business' } });
+  const B = `/api/b/${nb.data.id}`;
+  await c(`${B}/import`, { json: { files: [{ name: 'bank.csv', account: 'Business Checking', rows: [
+    { date: '2026-05-03', description: 'GRACE COMMUNITY CHURCH ONLINE GIVING', amount: -500 },
+    { date: '2026-06-03', description: 'GRACE COMMUNITY CHURCH ONLINE GIVING', amount: -100 },
+    { date: '2026-07-01', description: 'ST JUDE CHILDRENS RESEARCH', amount: -75 },
+    { date: '2026-07-02', description: 'CHECK 1201', amount: -300 }] }] } });
+  let d = (await c(`${B}/data`)).data;
+  assert.ok(d.categories.some(x => x.name === 'Charitable donations'));
+  const church = d.transactions.filter(t => /CHURCH/.test(t.description));
+  assert.ok(church.every(t => t.category === 'Charitable donations'), church.map(t => t.category).join());
+  assert.equal(church[0].wo.k, 'na');
+  // A check to a non-profit, named while sorting.
+  const ck = d.transactions.find(t => t.description === 'CHECK 1201');
+  await c(`${B}/checks`, { json: { check_no: '1201', date: ck.date, payee: 'Habitat for Humanity', amount: 300, category: 'Charitable donations', account: 'Business Checking' } });
+  const tax = (await c(`${B}/reports/tax-summary?year=2026`)).data;
+  assert.equal(tax.deductions || 0, 0, 'not on Schedule C');
+  const v = (await c(`${B}/reports/1099?year=2026`)).data;
+  assert.ok(!v.vendors.some(x => /habitat|church/i.test(x.name)), 'no 1099s for charities');
+  const zip = await c(`${B}/reports/year-end?year=2026&format=zip`);
+  const readme = await zipText(zip.buf, 'Read me first.txt');
+  assert.match(readme, /CHARITABLE DONATIONS/);
+  assert.match(readme, /\$600\.00 in 2 gifts \(1 of \$250 or more/);
+  assert.match(readme, /Habitat for Humanity: \$300\.00/);
+  assert.match(readme, /Total: \$975\.00/);
+});

@@ -27,7 +27,7 @@ export const isCardAccount = a => CARD.test(String(a || ''));
 // Payees in these categories never get a 1099 (employees get a W-2; tax offices, utilities,
 // insurers, banks, airlines and restaurants don't), however they were paid.
 const NEVER = new Set(['Wages', 'Taxes & licenses', 'Utilities', 'Phone & internet', 'Bank fees', 'Interest', 'Insurance', 'Meals', 'Travel',
-  'Software & subscriptions', 'Owner draw', 'Transfers', 'Credit card payments', 'Taxes', 'Fees & interest', 'Loans to others', 'Loans received']);
+  'Software & subscriptions', 'Owner draw', 'Transfers', 'Credit card payments', 'Taxes', 'Fees & interest', 'Loans to others', 'Loans received', 'Charitable donations', 'Gifts & donations']);
 const REVIEW = 'Checks & payments to review';
 // How it was paid: check and Zelle are yours to report; payment apps and cards usually report it themselves (1099-K).
 function method(t) {
@@ -433,6 +433,16 @@ export function accountantRoutes(pool, reports, ledger) {
     const loans = await all(`SELECT category, COALESCE(SUM(-amount) FILTER (WHERE amount < 0), 0)::float AS out, COALESCE(SUM(amount) FILTER (WHERE amount > 0), 0)::float AS in
       FROM transactions WHERE book_id = $1 AND category IN ('Loans to others', 'Loans received') AND date BETWEEN $2 AND $3 AND NOT voided GROUP BY category ORDER BY category`,
     [bookId, `${year}-01-01`, `${year}-12-31`]);
+    const giftRows = await all(`SELECT NULLIF(payee, '') AS payee, description, -amount::float AS paid FROM transactions
+      WHERE book_id = $1 AND category = 'Charitable donations' AND amount < 0 AND date BETWEEN $2 AND $3 AND NOT voided`, [bookId, `${year}-01-01`, `${year}-12-31`]);
+    const giftMap = new Map();
+    for (const g of giftRows) {
+      const k = merchantKey(g.payee || g.description) || g.description;
+      const x = giftMap.get(k) || { who: g.payee || payeeName(g.description) || g.description, total: 0, n: 0, big: 0 };
+      x.total += g.paid; x.n++; if (g.paid >= 250) x.big++;
+      giftMap.set(k, x);
+    }
+    const gifts = [...giftMap.values()].sort((a, b) => b.total - a.total);
     const readme = [
       `${b.legal_name || b.name}`, `Books for ${year}, prepared with Ledger on ${new Date().toISOString().slice(0, 10)}`,
       ...(b.address ? [b.address.replace(/\n/g, ', ')] : []), line,
@@ -452,6 +462,9 @@ export function accountantRoutes(pool, reports, ledger) {
       ...notes.map(i => `- Note: ${i.title}${i.detail ? `. ${i.detail}` : ''}`),
       ...(loans.length ? ['', 'LOANS (not income or expenses; for the balance sheet)', line,
         ...loans.map(x => `- ${x.category}: ${usd(x.out)} out, ${usd(x.in)} in during ${year}. Every line is on the Transactions sheet.`)] : []),
+      ...(gifts.length ? ['', 'CHARITABLE DONATIONS (not on Schedule C: for Schedule A, or the K-1 for an S-corp or partnership)', line,
+        ...gifts.map(x => `- ${x.who}: ${usd(x.total)} in ${x.n} gift${x.n === 1 ? '' : 's'}${x.big ? ` (${x.big} of $250 or more: a written acknowledgment from the charity is needed)` : ''}`),
+        `  Total: ${usd(gifts.reduce((s, x) => s + x.total, 0))}`] : []),
       '', 'WRITE-OFF DECISIONS', line,
       `- ${byClaude.length} decided by Claude (${usd(byClaude.reduce((s, t) => s - t.amount, 0))} spent, ${ded(byClaude)} counted as deductible).`,
       `- ${byYou.length} decided by the owner (${usd(byYou.reduce((s, t) => s - t.amount, 0))} spent, ${ded(byYou)} counted as deductible).`,
