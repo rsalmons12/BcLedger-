@@ -430,3 +430,9 @@ details.ifile>summary.h{display:block}details.ifile>summary.h span{margin-left:8
 .decide{white-space:nowrap}.decide select{min-height:32px;font-size:14px}
 .decidebtns{display:flex;gap:6px;flex-wrap:wrap;align-items:center}
 #yetab .stagepill{font-size:10px}
+.mark{white-space:nowrap}
+@media (max-width:520px){header .mark{font-size:22px}}
+.authfoot{margin-top:18px;font-size:13px}
+.aboutpage{max-width:46em;display:flex;flex-direction:column;gap:12px}
+.aboutpage h2{margin-top:14px}
+.aboutpage ul{margin:0;padding-left:1.2em;display:grid;gap:6px}

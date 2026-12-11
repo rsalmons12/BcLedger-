@@ -4,6 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Sign in · BC Book Ledger</title>
+<meta name="description" content="BC Book Ledger is a bookkeeping app for small businesses: bank statements, categories, checks, invoices and year-end reports.">
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%23ff4a1c'/%3E%3Crect x='7' y='17' width='4' height='8' fill='%23111'/%3E%3Crect x='14' y='11' width='4' height='14' fill='%23111'/%3E%3Crect x='21' y='6' width='4' height='19' fill='%23111'/%3E%3C/svg%3E">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -13,7 +14,7 @@
 <body class="auth">
 <div class="authwrap">
   <section class="authart" aria-hidden="true">
-    <span class="mark big"><span class="glyph"><i></i><i></i><i></i></span>Ledger</span>
+    <span class="mark big"><span class="glyph"><i></i><i></i><i></i></span>BC Book Ledger</span>
     <div class="authbars">
       <div><span>Sales</span><i class="w100"></i></div>
       <div><span>Supplies</span><i class="w46"></i></div>
@@ -21,10 +22,11 @@
       <div><span>Car &amp; truck</span><i class="w24"></i></div>
       <div><span>Software</span><i class="w11"></i></div>
     </div>
-    <p>Drop in statements, receipts and checks. Every dollar lands in the right bucket.</p>
+    <p>Bookkeeping for your business. Drop in statements, receipts and checks. Every dollar lands in the right bucket.</p>
   </section>
   <main class="authform">
     <h1 id="title">Sign in</h1>
+    <p class="hint">Sign in to BC Book Ledger with the email and password you chose for it.</p>
     <form id="form" novalidate>
       <label class="field">Email<input type="email" id="email" autocomplete="email" required></label>
       <label class="field">Password<input type="password" id="password" autocomplete="current-password" required></label>
@@ -34,6 +36,7 @@
       <button class="btn primary wide" id="submit">Sign in</button>
     </form>
     <p class="hint" id="switch" hidden></p>
+    <p class="hint authfoot">BC Book Ledger never asks for your bank login, card numbers or a crypto recovery phrase. <a href="/about">About and privacy</a></p>
   </main>
 </div>
 <script src="login.js"></script>

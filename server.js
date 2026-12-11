@@ -40,6 +40,7 @@ export function createApp(pool) {
   // Pages: the app needs a session; sign-in and shared invoices don't.
   app.get(['/', '/index.html'], (req, res) => (req.user ? res.sendFile(path.join(pub, 'index.html')) : res.redirect('/login')));
   app.get(['/login', '/login.html'], (req, res) => (req.user && !req.user.must_change_password ? res.redirect('/') : res.sendFile(path.join(pub, 'login.html'))));
+  app.get(['/about', '/privacy'], (req, res) => res.sendFile(path.join(pub, 'about.html')));
   app.use(express.static(pub, { index: false }));
 
   // Every /api/b/:bookId/... route: must be a member; changes need bookkeeper or above.
