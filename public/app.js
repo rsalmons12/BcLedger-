@@ -100,7 +100,30 @@ function renderSummary() {
 
 function renderSuspect() {
   suspect.render($('#suspect'), {
-    transactions: S.data.transactions, canWrite: can('write'),
+    transactions: S.data.transactions, imports: S.data.imports, canWrite: can('write'),
+    fix: async () => {
+      try {
+        const r = await api(B('/repair'), { method: 'POST' });
+        S.only = null; await load(); yearend.updateTab();
+        const parts = [r.reread && `read ${r.reread} statement${r.reread === 1 ? '' : 's'} again`, r.split && `split ${r.split} line${r.split === 1 ? '' : 's'} of checks run together`,
+          r.junk && `removed ${r.junk} balance line${r.junk === 1 ? '' : 's'}`, r.dups && `removed ${r.dups} line${r.dups === 1 ? '' : 's'} imported twice`].filter(Boolean);
+        const undo = { label: 'Undo', run: async () => {
+          for (let i = 0; i < r.added.length; i += 500) await api(B('/transactions/bulk'), { json: { ids: r.added.slice(i, i + 500), remove: true } });
+          await api(B('/transactions/restore'), { json: { rows: r.removed } }); await load(); toast('Undone.');
+        } };
+        const left = S.data.imports.filter(i => i.check && !i.check.ok).length;
+        toast(`${parts.length ? 'Done: ' + parts.join(', ') + '.' : 'Nothing needed fixing.'}${r.notReread ? ` ${r.notReread} older PDF statement${r.notReread === 1 ? ' wasn’t' : 's weren’t'} kept, so ${r.notReread === 1 ? 'it' : 'they'} couldn’t be read again: remove ${r.notReread === 1 ? 'it' : 'them'} under Statements and drop ${r.notReread === 1 ? 'it' : 'them'} in again.` : ''}${left ? ` ${left} statement${left === 1 ? ' still doesn’t' : 's still don’t'} add up.` : ''}`,
+          r.added.length || r.removed.length ? [undo] : [], 30000);
+      } catch (e) { toast(e.message); }
+    },
+    rename: async (from, to) => {
+      if (!confirm(`Move every line in “${from}” to “${to}”?`)) return;
+      try {
+        const r = await api(B('/accounts/rename'), { json: { from, to } });
+        await load();
+        toast(`Moved ${r.moved} line${r.moved === 1 ? '' : 's'} to ${to}${r.removed.length ? `, and removed ${r.removed.length} already there` : ''}.`, r.removed.length ? [undoRestore(r.removed)] : []);
+      } catch (e) { toast(e.message); }
+    },
     show: (list, label) => { S.only = new Set(list.map(t => t.id)); S.onlyLabel = label; S.lim = 500; render(); $('#txsec').scrollIntoView({ behavior: 'smooth' }); },
     remove: async list => {
       const ids = list.map(t => t.id), before = snapshot(ids);
@@ -310,7 +333,7 @@ $('#aisort').onclick = async () => {
 
 function renderAdmin() {
   const d = S.data;
-  $('#imports').innerHTML = d.imports.map(i => `<li><span><b>${esc(i.account)}</b><span class="sub">${esc(i.filename)} · ${i.remaining} transaction${i.remaining === 1 ? '' : 's'}${i.first ? ` · ${esc(i.first)} to ${esc(i.last)}` : ''}${i.skipped ? ` · ${i.skipped} duplicate${i.skipped === 1 ? '' : 's'} skipped` : ''}</span></span><button class="x" data-imp="${i.id}">Remove</button></li>`).join('')
+  $('#imports').innerHTML = d.imports.map(i => `<li><span><b>${esc(i.account)}</b><span class="sub">${esc(i.filename)} · ${i.remaining} transaction${i.remaining === 1 ? '' : 's'}${i.first ? ` · ${esc(i.first)} to ${esc(i.last)}` : ''}${i.skipped ? ` · ${i.skipped} duplicate${i.skipped === 1 ? '' : 's'} skipped` : ''} ${balTag(i.check)}</span></span><button class="x" data-imp="${i.id}">Remove</button></li>`).join('')
     || '<li class="hint">No statements yet.</li>';
   $('#rulecat').innerHTML = catOptions(d.categories.find(c => c.kind === 'spend')?.name);
   $('#rules').innerHTML = d.rules.map(r => `<li><span><span class="pat">“${esc(r.pattern)}”</span> → ${esc(r.category)}<span class="sub">${r.origin === 'claude' ? 'Suggested by Claude' : 'Your rule'}</span></span><button class="x" data-rule="${r.id}">Delete</button></li>`).join('')
@@ -439,6 +462,13 @@ async function remap(i, el) {
   } catch (e) { toast(e.message); }
 }
 
+// Starting balance + what was read = ending balance? Shown on each statement.
+function balTag(c, long) {
+  if (!c) return '';
+  if (c.ok) return `<span class="baltag ok" title="Starts ${esc(fmt(c.begin))}, ends ${esc(fmt(c.end))}">✓ Matches the statement</span>`;
+  return `<span class="baltag bad">Off by ${esc(fmt(c.off))}</span>${long ? `<div class="err">The statement goes from ${esc(fmt(c.begin))} to ${esc(fmt(c.end))}, a change of ${esc(fmt(c.change))}, but the lines read here add up to ${esc(fmt(c.read))}. Some lines are missing or were read wrong. Check the list before importing${S.data?.ai ? '' : ', or connect Claude, which reads statements more reliably'}.</div>` : ''}`;
+}
+
 function showImport(redraw) {
   const many = pending.length > 4;
   const draw = () => {
@@ -454,8 +484,8 @@ function showImport(redraw) {
         <label><input type="checkbox" class="flip" ${f.flip ? 'checked' : ''}> Flip signs (expenses are shown as positive numbers, as on most reports and card statements)</label>
         ${withCat.length ? `<div class="hint">${matched.length} of ${withCat.length} rows use the file's own category.${unknown.length ? ` Not one of your categories, so Ledger sorts these itself: ${unknown.slice(0, 6).map(esc).join(', ')}${unknown.length > 6 ? '…' : ''}.` : ''}</div>` : ''}
         <table>${rows.slice(0, 5).map(r => `<tr><td>${esc(r.date)}</td><td>${esc(r.description)}${r.matched ? ` <small class="hint">→ ${esc(r.matched)}</small>` : ''}</td><td>${fmt(r.amount)}</td></tr>`).join('')}</table>
-        <div class="hint">${fmt0(out)} going out across this file.</div>`;
-      const head = `${esc(f.name)} <span>${f.method ? esc(f.method) + ' · ' : ''}${rows.length} transactions${dates.length ? ` · ${dates[0]} to ${dates[dates.length - 1]}` : ''}</span>`;
+        <div class="hint">${fmt0(out)} going out across this file. ${balTag(f.check)}</div>${f.check && !f.check.ok ? balTag(f.check, true).replace(/^<span[^>]*>[^<]*<\/span>/, '') : ''}`;
+      const head = `${esc(f.name)}${many && f.check && !f.check.ok ? ' <b class="errtag">doesn\'t add up</b>' : ''} <span>${f.method ? esc(f.method) + ' · ' : ''}${rows.length} transactions${dates.length ? ` · ${dates[0]} to ${dates[dates.length - 1]}` : ''}</span>`;
       // Many files: one line each, opened on click, so the dialog stays short.
       if (many) return `<details class="ifile" data-i="${i}"${f.error || !f.rows.length || f.open ? ' open' : ''}><summary class="h">${head}${f.error ? ' <b class="errtag">can\'t read</b>' : ''}</summary>${body}${f.columns ? mappingHTML(f) : ''}</details>`;
       return `<div class="ifile" data-i="${i}">

@@ -6,7 +6,7 @@ import path from 'node:path';
 import { tx } from '../lib/db.js';
 import { need } from '../lib/access.js';
 import { categorizeFor, merchantKey, normalize, resolveCategory, LARGE, LARGE_CAT, accountFromFile } from '../lib/categorize.js';
-import { parseCSVText, parseRows, parseOFX, parsePDFLines, xlsxToRows, pdfToLines, guessFlip } from '../lib/parse.js';
+import { parseCSVText, parseRows, parseOFX, parsePDFLines, xlsxToRows, pdfToLines, guessFlip, balanceCheck } from '../lib/parse.js';
 import { aiEnabled, extractFromPDF, categorizeWithClaude, decideWriteOffs } from '../lib/ai.js';
 import { sendXLSX } from '../lib/table.js';
 import { writeOff } from '../lib/writeoff.js';
@@ -99,8 +99,8 @@ export function ledgerRoutes(pool, loadBook) {
     const [cats, rules, imports, transactions, attachments] = await Promise.all([
       categories(id),
       rulesFor(id),
-      all(`SELECT i.id, i.filename, i.account, i.added, i.skipped, i.created_at,
-             COUNT(t.id)::int AS remaining, MIN(t.date) AS first, MAX(t.date) AS last
+      all(`SELECT i.id, i.filename, i.account, i.added, i.skipped, i.created_at, i.stated, i.read_net::float AS read_net,
+             COUNT(t.id)::int AS remaining, MIN(t.date) AS first, MAX(t.date) AS last, COALESCE(SUM(t.amount), 0)::float AS net
            FROM imports i LEFT JOIN transactions t ON t.import_id = i.id AND t.book_id = i.book_id
            WHERE i.book_id = $1 GROUP BY i.id ORDER BY i.id DESC`, [id]),
       all(`SELECT id, account, date, description, amount, category, source, guess, note, import_id, check_no, payee, cleared_on, wo_decision
@@ -108,6 +108,8 @@ export function ledgerRoutes(pool, loadBook) {
       all('SELECT transaction_id, COUNT(*)::int n FROM attachments WHERE book_id = $1 AND transaction_id IS NOT NULL GROUP BY transaction_id', [id]),
     ]);
     const files = Object.fromEntries(attachments.map(a => [a.transaction_id, a.n]));
+    // Lines skipped as already in the books belong to another statement, so use what was read then.
+    for (const i of imports) { i.check = balanceCheck(i.stated, i.skipped && i.read_net !== null ? i.read_net : i.net); delete i.stated; delete i.read_net; delete i.net; }
     const catOf = Object.fromEntries(cats.map(c => [c.name, c]));
     for (const t of transactions) { t.files = files[t.id] || 0; t.wo = writeOff(t, catOf[t.category], req.book.kind); delete t.wo_decision; }
     res.json({ ai: aiEnabled(), categories: cats, rules, imports, transactions });
@@ -131,11 +133,7 @@ export function ledgerRoutes(pool, loadBook) {
       try {
         let parsed, method, table = null;
         if (ext === '.pdf' || f.mimetype === 'application/pdf') {
-          if (aiEnabled()) {
-            try { parsed = { rows: await extractFromPDF(f.buffer, name), hasDebitCredit: true }; method = 'Read by Claude'; }
-            catch (e) { console.warn('Claude PDF read failed, falling back to text:', e.message); }
-          }
-          if (!parsed || !parsed.rows.length) { parsed = parsePDFLines(await pdfToLines(f.buffer)); method = 'Read from PDF text'; }
+          ({ parsed, method } = await readPDF(f.buffer, name));
         } else if (ext === '.xls') {
           throw new Error('Old .xls files can’t be read. Open it in Excel and save as .xlsx or .csv.');
         } else if (ext === '.xlsx' || f.buffer.subarray(0, 2).toString() === 'PK') {
@@ -156,7 +154,8 @@ export function ledgerRoutes(pool, loadBook) {
           for (const x of parsed.rows) if (x.category) x.matched = resolveCategory(x.category, names) || null;
         }
         const rows = parsed.rows.filter(x => x.date && Number.isFinite(x.amount) && x.amount !== 0);
-        results.push({ name, account, method, rows, flip: guessFlip(rows, parsed.hasDebitCredit), columns, sample, map, start, rowCount: table ? table.length : null,
+        const net = rows.reduce((a, x) => a + x.amount, 0);
+        results.push({ name, account, method, rows, stated: parsed.stated || null, check: balanceCheck(parsed.stated, net), flip: guessFlip(rows, parsed.hasDebitCredit), columns, sample, map, start, rowCount: table ? table.length : null,
           error: rows.length ? null : table ? 'Ledger couldn’t tell which columns are the date and amount. Pick them below.' : 'No transactions found in this file.' });
       } catch (e) {
         console.error(e);
@@ -166,6 +165,17 @@ export function ledgerRoutes(pool, loadBook) {
     res.json({ files: results });
   });
 
+  // A PDF statement: Claude reads it when connected, otherwise its text is parsed.
+  async function readPDF(buffer, name) {
+    if (aiEnabled()) {
+      try {
+        const x = await extractFromPDF(buffer, name);
+        if (x.rows.length) return { parsed: { rows: x.rows, hasDebitCredit: true, stated: x.stated }, method: 'Read by Claude' };
+      } catch (e) { console.warn('Claude PDF read failed, falling back to text:', e.message); }
+    }
+    return { parsed: parsePDFLines(await pdfToLines(buffer)), method: 'Read from PDF text' };
+  }
+
   async function insertRows(c, bookId, importId, account, rows, rules, names) {
     const seen = new Map(), cols = { id: [], date: [], description: [], amount: [], category: [], source: [], guess: [] };
     // Checks keyed in the register that the bank hasn't shown yet.
@@ -173,7 +183,11 @@ export function ledgerRoutes(pool, loadBook) {
       'SELECT id, check_no, amount FROM transactions WHERE book_id = $1 AND check_no IS NOT NULL AND cleared_on IS NULL AND NOT voided', [bookId]);
     const outstanding = new Map(open.map(t => [`${t.check_no.replace(/^0+/, '')}|${t.amount.toFixed(2)}`, t.id]));
     const { rows: [bk] } = await c.query('SELECT closed_through::text AS closed FROM books WHERE id = $1', [bookId]);
-    let cleared = 0, locked = 0;
+    // What this account already holds, so a statement read twice adds nothing.
+    const { rows: have } = await c.query('SELECT date::text AS date, amount::float AS amount, description FROM transactions WHERE book_id = $1 AND lower(account) = lower($2)', [bookId, account]);
+    const already = new Map();
+    for (const t of have) { const k = `${t.date}|${t.amount.toFixed(2)}|${normalize(t.description)}`; already.set(k, (already.get(k) || 0) + 1); }
+    let cleared = 0, locked = 0, dupes = 0;
     for (const x of rows.slice(0, 20000)) {
       const amount = Math.round(x.amount * 100) / 100;
       const date = String(x.date).slice(0, 10);
@@ -192,20 +206,21 @@ export function ledgerRoutes(pool, loadBook) {
       const base = `${account.toLowerCase()}|${date}|${amount.toFixed(2)}|${normalize(description)}`;
       const n = (seen.get(base) || 0) + 1; // two identical coffees on one day are both real
       seen.set(base, n);
+      if (n <= (already.get(`${date}|${amount.toFixed(2)}|${normalize(description)}`) || 0)) { dupes++; continue; }
       const given = x.category && resolveCategory(x.category, names);
       const f = given ? { category: given, source: 'manual' } : fileIt(description, amount, rules, names, account);
       cols.id.push(crypto.createHash('sha1').update(`${base}#${n}`).digest('hex').slice(0, 20));
       cols.date.push(date); cols.description.push(description); cols.amount.push(amount);
       cols.category.push(f.category); cols.source.push(f.source); cols.guess.push(f.guess || null);
     }
-    if (!cols.id.length) return { added: 0, total: 0, ids: [], cleared, locked };
+    if (!cols.id.length) return { added: 0, total: dupes, ids: [], cleared, locked };
     const ins = await c.query(
       `INSERT INTO transactions (book_id, id, import_id, account, date, description, amount, category, source, guess)
        SELECT $1, v.id, $2, $3, v.d, v.descr, v.amt, v.cat, v.src, v.g
        FROM unnest($4::text[], $5::date[], $6::text[], $7::numeric[], $8::text[], $9::text[], $10::text[]) AS v(id, d, descr, amt, cat, src, g)
        ON CONFLICT (book_id, id) DO NOTHING RETURNING id`,
       [bookId, importId, account, cols.id, cols.date, cols.description, cols.amount, cols.category, cols.source, cols.guess]);
-    return { added: ins.rowCount, total: cols.id.length, ids: ins.rows.map(x => x.id), cleared, locked };
+    return { added: ins.rowCount, total: cols.id.length + dupes, ids: ins.rows.map(x => x.id), cleared, locked };
   }
 
   // Step 2: save checked rows. Duplicates (same account, date, amount, description) are skipped.
@@ -221,7 +236,9 @@ export function ledgerRoutes(pool, loadBook) {
           [bookId, String(f.name || 'statement').slice(0, 200), account, req.user.id]);
         const rows = (Array.isArray(f.rows) ? f.rows : []).map(x => ({ ...x, amount: f.flip ? -x.amount : x.amount }));
         const { added, total, cleared, locked } = await insertRows(c, bookId, imp.id, account, rows, rules, names);
-        if (added || cleared) await c.query('UPDATE imports SET added = $1, skipped = $2 WHERE id = $3', [added, total - added, imp.id]);
+        const stated = f.stated && Number.isFinite(+f.stated.begin) && Number.isFinite(+f.stated.end) ? { begin: +f.stated.begin, end: +f.stated.end } : null;
+        const readNet = Math.round(rows.reduce((a, x) => a + (Number(x.amount) || 0), 0) * 100) / 100;
+        if (added || cleared) await c.query('UPDATE imports SET added = $1, skipped = $2, stated = $4, read_net = $5 WHERE id = $3', [added, total - added, imp.id, stated, readNet]);
         else await c.query('DELETE FROM imports WHERE id = $1', [imp.id]);
         out.push({ name: f.name, account, added, skipped: total - added, cleared, locked, importId: added ? imp.id : null });
       }
@@ -300,6 +317,135 @@ export function ledgerRoutes(pool, loadBook) {
           rows.map(x => (SOURCES.includes(x.source) ? x.source : 'auto')), rows.map(x => String(x.note || '').slice(0, 500))]);
     }
     res.json({ ok: true });
+  });
+
+  // "Fix my books": re-read the statements Ledger kept, split checks run together on one
+  // line, drop balance lines and the same lines imported into two accounts. Returns what
+  // was removed and added, so the page can undo it.
+  const FULL = `SELECT id, import_id, account, date::text AS date, description, amount::float AS amount, category, source, note
+    FROM transactions WHERE book_id = $1 AND NOT voided`;
+  const keyOf = t => `${String(t.date).slice(0, 10)}|${Number(t.amount).toFixed(2)}|${normalize(t.description)}`;
+  const noWords = d => !/[a-z]{2,}/i.test(String(d).replace(/\b(check|chk)\b/gi, '')) && !/^(check|chk)\s*#?\s*\d+$/i.test(String(d).trim());
+  const unclear = a => !/[a-z]/i.test(a) || accountFromFile(a) === 'Bank account' && a !== 'Bank account';
+
+  r.post(`${B}/repair`, async (req, res) => {
+    const bookId = req.book.id;
+    const [rules, names] = await Promise.all([orderedRules(bookId), categoryNames(bookId)]);
+    const [bk] = await all('SELECT closed_through::text AS closed FROM books WHERE id = $1', [bookId]);
+    const open = t => !bk.closed || t.date > bk.closed;
+    const removed = [], added = [];
+    const out = { reread: 0, split: 0, junk: 0, dups: 0, notReread: 0 };
+    const drop = async (c, rows) => {
+      if (!rows.length) return;
+      await c.query('DELETE FROM transactions WHERE book_id = $1 AND id = ANY($2::text[])', [bookId, rows.map(t => t.id)]);
+      removed.push(...rows);
+    };
+
+    // 1. Statements whose PDF was kept: read them again with today's reader.
+    const imports = await all('SELECT id, filename, account, stated FROM imports WHERE book_id = $1 ORDER BY id', [bookId]);
+    for (const imp of imports.filter(i => /\.pdf$/i.test(i.filename))) {
+      const [file] = await all('SELECT data FROM attachments WHERE book_id = $1 AND lower(statement_account) = lower($2) AND filename = $3 ORDER BY id DESC LIMIT 1', [bookId, imp.account, imp.filename]);
+      if (!file) { out.notReread++; continue; }
+      let parsed;
+      try { ({ parsed } = await readPDF(file.data, imp.filename)); } catch (e) { console.error(e); continue; }
+      let rows = (parsed.rows || []).filter(x => x.date && Number.isFinite(x.amount) && x.amount).map(x => ({ ...x, date: String(x.date).slice(0, 10) }));
+      if (!rows.length) continue;
+      const old = await all(FULL + ' AND import_id = $2', [bookId, imp.id]);
+      // Use the same signs as when it was imported (card statements are often flipped).
+      const oldKeys = new Set(old.map(keyOf));
+      const score = sign => rows.filter(x => oldKeys.has(keyOf({ ...x, amount: sign * x.amount }))).length;
+      const sign = old.length ? (score(-1) > score(1) ? -1 : 1) : (guessFlip(rows, parsed.hasDebitCredit) ? -1 : 1);
+      rows = rows.map(x => ({ ...x, amount: Math.round(sign * x.amount * 100) / 100 }));
+      // Keep every old line the new reading also has (with its category, payee and notes);
+      // match on date and amount when the wording differs.
+      const left = [...old], fresh = [];
+      const take = test => { const i = left.findIndex(test); if (i < 0) return false; left.splice(i, 1); return true; };
+      const unmatched = rows.filter(x => !take(t => keyOf(t) === keyOf(x)));
+      for (const x of unmatched) if (!take(t => t.date === x.date && t.amount.toFixed(2) === x.amount.toFixed(2))) fresh.push(x);
+      const gone = left.filter(open);
+      const net = list => list.reduce((a, t) => a + t.amount, 0);
+      const stated = parsed.stated || imp.stated;
+      const before = balanceCheck(stated, net(old)), after = balanceCheck(stated, net(rows));
+      const better = after ? !before || after.off <= before.off : old.some(t => noWords(t.description));
+      if (!better || (!gone.length && !fresh.length)) {
+        if (parsed.stated) await pool.query('UPDATE imports SET stated = $2 WHERE id = $1', [imp.id, parsed.stated]);
+        continue;
+      }
+      await tx(pool, async c => {
+        await drop(c, gone);
+        const r2 = await insertRows(c, bookId, imp.id, imp.account, fresh, rules, names);
+        added.push(...r2.ids);
+        await c.query('UPDATE imports SET stated = $2, read_net = $3 WHERE id = $1', [imp.id, stated, Math.round(net(rows) * 100) / 100]);
+      });
+      out.reread++;
+    }
+
+    // 2. Lines with no words left over from earlier readings.
+    let txs = await all(FULL, [bookId]);
+    await tx(pool, async c => {
+      for (const t of txs.filter(t => open(t) && noWords(t.description))) {
+        if (/^\d{2,7}\*?$/.test(t.description.trim())) { // a bare check number
+          await c.query('UPDATE transactions SET description = $3 WHERE book_id = $1 AND id = $2', [bookId, t.id, `CHECK ${t.description.trim().replace(/\*$/, '')}`]);
+          out.split++;
+          continue;
+        }
+        const [y, m, d] = t.date.split('-');
+        const split = parsePDFLines([`${m}/${d}/${y} ${t.description} ${t.amount.toFixed(2)}`]).rows;
+        if (split.length > 1 && split.every(x => /^CHECK \d+$/.test(x.description))) {
+          await drop(c, [t]);
+          const r2 = await insertRows(c, bookId, t.import_id, t.account, split, rules, names);
+          added.push(...r2.ids);
+          out.split++;
+        } else { await drop(c, [t]); out.junk++; }
+      }
+    });
+
+    // 3. The same line in two accounts: keep one copy.
+    txs = await all(FULL, [bookId]);
+    const sums = await all('SELECT i.id, i.stated, i.skipped, i.read_net::float AS read_net, COALESCE(SUM(t.amount), 0)::float AS net FROM imports i LEFT JOIN transactions t ON t.import_id = i.id AND t.book_id = i.book_id WHERE i.book_id = $1 GROUP BY i.id', [bookId]);
+    const okImp = new Set(sums.filter(i => balanceCheck(i.stated, i.skipped && i.read_net !== null ? i.read_net : i.net)?.ok).map(i => i.id));
+    const per = {};
+    for (const t of txs) per[t.account] = (per[t.account] || 0) + 1;
+    const groups = new Map();
+    for (const t of txs) { const k = keyOf(t); if (!groups.has(k)) groups.set(k, []); groups.get(k).push(t); }
+    const copies = [];
+    for (const list of groups.values()) {
+      const accts = [...new Set(list.map(t => t.account))];
+      if (accts.length < 2) continue;
+      // Keep the copy from a statement that adds up, then a real account name over one made
+      // from a file name, then the account with more lines.
+      const rank = t => [okImp.has(t.import_id) ? 0 : 1, unclear(t.account) ? 1 : 0, -per[t.account]];
+      const cmp = (a, b) => { const x = rank(a), y = rank(b); return x[0] - y[0] || x[1] - y[1] || x[2] - y[2] || a.account.localeCompare(b.account); };
+      const keep = [...list].sort(cmp)[0].account;
+      copies.push(...list.filter(t => t.account !== keep && open(t)));
+    }
+    await tx(pool, c => drop(c, copies));
+    out.dups = copies.length;
+
+    const accounts = Object.entries(per).filter(([a]) => unclear(a)).map(([name]) => ({ name, n: txs.filter(t => t.account === name && !copies.includes(t)).length })).filter(a => a.n);
+    res.json({ ...out, unclear: accounts, removed, added });
+  });
+
+  // Rename an account (or fold it into another one). Lines already in the other account are not doubled.
+  r.post(`${B}/accounts/rename`, async (req, res) => {
+    const bookId = req.book.id;
+    const from = String(req.body?.from || '').trim(), to = String(req.body?.to || '').trim().slice(0, 80);
+    if (!from || !to) return res.status(400).json({ error: 'Type the account name.' });
+    if (from === to) return res.json({ moved: 0, removed: [] });
+    const [bk] = await all('SELECT closed_through::text AS closed FROM books WHERE id = $1', [bookId]);
+    const result = await tx(pool, async c => {
+      const { rows: target } = await c.query(FULL + ' AND account = $2', [bookId, to]);
+      const { rows: mine } = await c.query(FULL + ' AND account = $2 AND ($3::date IS NULL OR date > $3::date)', [bookId, from, bk.closed]);
+      const have = new Map();
+      for (const t of target) have.set(keyOf(t), (have.get(keyOf(t)) || 0) + 1);
+      const dup = mine.filter(t => { const n = have.get(keyOf(t)) || 0; if (n) have.set(keyOf(t), n - 1); return n > 0; });
+      if (dup.length) await c.query('DELETE FROM transactions WHERE book_id = $1 AND id = ANY($2::text[])', [bookId, dup.map(t => t.id)]);
+      const { rowCount } = await c.query('UPDATE transactions SET account = $3 WHERE book_id = $1 AND account = $2 AND ($4::date IS NULL OR date > $4::date)', [bookId, from, to, bk.closed]);
+      await c.query('UPDATE imports SET account = $3 WHERE book_id = $1 AND account = $2', [bookId, from, to]);
+      await c.query('UPDATE attachments SET statement_account = $3, note = $4 WHERE book_id = $1 AND statement_account = $2', [bookId, from, to, `Statement: ${to}`]);
+      return { moved: rowCount, removed: dup };
+    });
+    res.json(result);
   });
 
   r.delete(`${B}/imports/:id`, async (req, res) => {

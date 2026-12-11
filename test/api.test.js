@@ -827,3 +827,86 @@ test('Statement file names with month/year become a plain account name', async (
   const { rows } = parsePDFLines(['11/04 1184* -1,200.00 11/16/26 1188 -22,700.00'], 2026);
   assert.deepEqual(rows.map(r => [r.description, r.amount]), [['CHECK 1184', -1200], ['CHECK 1188', -22700]]);
 });
+
+// A real (tiny) PDF with one line of text per row, for the PDF reader.
+function makePDF(lines) {
+  const esc = s => s.replace(/[\\()]/g, m => '\\' + m);
+  const stream = 'BT /F1 9 Tf 12 TL 40 760 Td ' + lines.map(l => `(${esc(l)}) Tj T*`).join(' ') + ' ET';
+  const objs = ['<< /Type /Catalog /Pages 2 0 R >>', '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+    '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R >>',
+    `<< /Length ${stream.length} >>\nstream\n${stream}\nendstream`, '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>'];
+  let out = '%PDF-1.4\n'; const at = [];
+  objs.forEach((o, i) => { at.push(out.length); out += `${i + 1} 0 obj\n${o}\nendobj\n`; });
+  const x = out.length;
+  out += `xref\n0 ${objs.length + 1}\n0000000000 65535 f \n${at.map(n => String(n).padStart(10, '0') + ' 00000 n \n').join('')}trailer\n<< /Size ${objs.length + 1} /Root 1 0 R >>\nstartxref\n${x}\n%%EOF`;
+  return Buffer.from(out, 'latin1');
+}
+
+test('Fix my books: balance check, re-read, merged checks, repeats, account rename', { skip }, async () => {
+  const c = client();
+  await c('/api/auth/login', { json: { email: 'a@example.com', password: 'correct horse battery' } });
+  const nb = await c('/api/books', { json: { name: 'Repair Co', kind: 'business' } });
+  const B = `/api/b/${nb.data.id}`;
+  // The statement as the bank printed it.
+  const pdf = makePDF(['Business Checking November 2026', 'Beginning balance on 11/01/26 $30,000.00',
+    '11/03 HOME DEPOT 1234 -500.00', '11/05 CUSTOMER DEPOSIT 2,000.00',
+    'Checks paid', '11/04 1184* -1,200.00 11/16/26 1188 -22,700.00',
+    'Daily ledger balance', '11/03 29,500.00 11/05 31,500.00', 'Ending balance on 11/30/26 $7,600.00']);
+  const form = new FormData(); form.append('files', new Blob([pdf]), '11-2026eStmt.pdf');
+  const prev = await c(`${B}/preview`, { form });
+  const f = prev.data.files[0];
+  assert.equal(f.account, 'Bank account');
+  assert.deepEqual(f.rows.map(r => r.amount), [-500, 2000, -1200, -22700]);
+  assert.equal(f.check.ok, true, JSON.stringify(f.check));
+
+  // What an older version read: the two checks on one line, plus a balance line.
+  const old = { ...f, account: '11/2026eStmt', stated: { begin: 30000, end: 7600 }, rows: [
+    { date: '2026-11-03', description: 'HOME DEPOT 1234', amount: -500 },
+    { date: '2026-11-05', description: 'CUSTOMER DEPOSIT', amount: 2000 },
+    { date: '2026-11-04', description: '1184* -1,200.00 11/16/26 1188', amount: -22700 },
+    { date: '2026-11-03', description: '29,500.00 11/05', amount: 31500 }] };
+  delete old.check;
+  // And the same deposit again under another name.
+  const twice = { name: 'checking.csv', account: 'Business Checking', rows: [{ date: '2026-11-05', description: 'CUSTOMER DEPOSIT', amount: 2000 }, { date: '2026-11-20', description: 'RENT', amount: -1000 }] };
+  await c(`${B}/import`, { json: { files: [old, twice] } });
+  let d = (await c(`${B}/data`)).data;
+  const imp = d.imports.find(i => i.account === '11/2026eStmt');
+  assert.equal(imp.check.ok, false);
+  // The statement file itself was kept, as the page does after an import.
+  const sf = new FormData(); sf.append('account', '11/2026eStmt'); sf.append('year', '2026'); sf.append('files', new Blob([pdf]), '11-2026eStmt.pdf');
+  assert.equal((await c(`${B}/statements`, { form: sf })).status, 200);
+
+  const r = await c(`${B}/repair`, { method: 'POST' });
+  assert.equal(r.status, 200, JSON.stringify(r.data));
+  assert.equal(r.data.reread, 1);
+  d = (await c(`${B}/data`)).data;
+  const lines = d.transactions.filter(t => t.account === '11/2026eStmt').map(t => `${t.description} ${t.amount}`).sort();
+  assert.deepEqual(lines, ['CHECK 1184 -1200', 'CHECK 1188 -22700', 'CUSTOMER DEPOSIT 2000', 'HOME DEPOT 1234 -500'], lines.join(' | '));
+  assert.equal(d.imports.find(i => i.account === '11/2026eStmt').check.ok, true);
+  assert.equal(d.transactions.filter(t => t.description === 'CUSTOMER DEPOSIT').length, 1, 'the repeat is gone, kept with the statement that adds up');
+  assert.deepEqual(r.data.unclear.map(a => a.name), ['11/2026eStmt']);
+
+  // Undo puts it all back.
+  await c(`${B}/transactions/bulk`, { json: { ids: r.data.added, remove: true } });
+  await c(`${B}/transactions/restore`, { json: { rows: r.data.removed } });
+  assert.equal((await c(`${B}/data`)).data.transactions.length, 6);
+  await c(`${B}/repair`, { method: 'POST' });
+
+  // Fold the file-named account into the real one.
+  const mv = await c(`${B}/accounts/rename`, { json: { from: '11/2026eStmt', to: 'Business Checking' } });
+  assert.equal(mv.data.moved, 4);
+  d = (await c(`${B}/data`)).data;
+  assert.deepEqual([...new Set(d.transactions.map(t => t.account))], ['Business Checking']);
+  assert.equal(d.transactions.length, 5);
+  // Dropping the same statement in again adds nothing.
+  const again = await c(`${B}/import`, { json: { files: [{ ...f, account: 'Business Checking' }] } });
+  assert.equal(again.data.summary[0].added, 0);
+});
+
+test('Text reader merged-check repair without a kept file', { skip }, async () => {
+  const { parsePDFLines, statedBalances, balanceCheck } = await import('../lib/parse.js');
+  assert.deepEqual(statedBalances(['Previous Balance $1,000.00', 'New Balance $1,250.00']), { begin: 1000, end: 1250 });
+  assert.equal(balanceCheck({ begin: 1000, end: 1250 }, -250).ok, true, 'card: purchases raise the balance');
+  assert.equal(balanceCheck({ begin: 1000, end: 1250 }, -200).off, 50);
+  assert.equal(parsePDFLines(['11/04/2026 1184* -1,200.00 11/16/26 1188 -22700.00']).rows.length, 2);
+});

@@ -441,3 +441,12 @@ details.ifile>summary.h{display:block}details.ifile>summary.h span{margin-left:8
 .suspect .sline p{margin:0;max-width:62em}
 .suspect .btns{display:flex;gap:8px;flex-wrap:wrap}
 .suspectband{padding-bottom:0}
+
+.baltag{display:inline-block;font-size:12px;font-weight:600;padding:1px 7px;border-radius:9px;white-space:nowrap}
+.baltag.ok{background:#e3f1e6;color:#1f6b33}.baltag.bad{background:#fbe3dc;color:#a3321a}
+.suspect .ph{display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap}
+.suspect .fixwhat{margin-top:-4px}
+.suspect .renames{display:grid;gap:8px;width:100%}
+.suspect .ren{display:grid;grid-template-columns:minmax(160px,1fr) minmax(180px,1.2fr) auto;gap:8px;align-items:center}
+.suspect .ren small{color:var(--muted,#777);font-weight:400}
+@media (max-width:640px){.suspect .ren{grid-template-columns:1fr auto}.suspect .ren>span{grid-column:1/-1}}

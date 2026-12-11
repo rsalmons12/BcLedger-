@@ -104,6 +104,18 @@ The checklist flags what's left to do: transactions without a category, months w
 
 **Write-offs**: in a business's books every expense gets an answer next to its category: **Write-off**, **50% write-off** (meals), **Not a write-off** (fines, owner draws, donations), **Sort first**, or, when it isn't clear, **Needs a decision** (income tax payments, loan payments, equipment over $2,500) or **Could be personal** (groceries, personal care and the like). Claude decides those (see Year-end), or you do; a decision shows as Write-off, 50%, a percentage, or Not a write-off, with who decided and why. The Reports tab totals them for the year, and the transaction downloads and package have Write-off? and Why columns.
 
+## When the totals look wrong
+
+Each PDF statement is checked against itself: its beginning balance plus the lines read must equal its ending balance. The upload preview and the Statements list show "✓ Matches the statement" or "Off by $…".
+
+When something looks off, the Overview shows **These totals may be off**, and **Fix my books**:
+- reads the PDF statements Ledger kept again with today's reader (keeping categories, payees and notes on lines that are still there),
+- splits checks printed side by side on one line into one check each,
+- removes balance-table lines and lines imported into two accounts (keeping the copy from a statement that adds up),
+- can be undone.
+
+Accounts named after a file ("11/2026eStmt") can be moved into the real account; lines already there aren't doubled, and dropping the same statement in again adds nothing.
+
 ## A whole year at once
 
 Drop all of a year's statements in at once (up to 100 files). Ledger reads them a few at a time and shows a grid of accounts by month before you import, flagging any month an account has no transactions for. Dates and words like "Statement" or "Jan" are taken out of file names, so "checking 2026-01.csv" through "checking 2026-12.csv" all go to one account named "checking"; type over a name in the grid to rename it for all its files. After the import, the Overview's **Month by month** table shows money in, out, net and what's left to sort for each month, with a column per account that says "missing" for any gap. Click a month to open it. **Excel** downloads have one sheet per month after the full list.
