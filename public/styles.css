@@ -459,3 +459,7 @@ details.ifile>summary.h{display:block}details.ifile>summary.h span{margin-left:8
 .rvyes{margin-bottom:6px}
 .histlist{max-height:420px;overflow:auto}.histlist li.undone b{text-decoration:line-through;color:var(--muted,#888)}
 #undobtn:disabled{opacity:.45;cursor:default}
+.top .topq{background:#1f1f1f;color:#fff;border:1px solid #444;border-radius:8px;padding:8px 12px;min-width:240px;font:inherit}
+.top .topq::placeholder{color:#999}
+.qper{margin-left:8px;font-size:13px;white-space:nowrap}
+@media (max-width:700px){.top .topq{min-width:0;width:100%;order:-1}}

@@ -16,6 +16,8 @@
   <label class="sr" for="bookpick">Business</label>
   <select id="bookpick" class="bookpick"></select>
   <div class="topctl">
+    <label class="sr" for="topq">Search</label>
+    <input type="search" id="topq" class="topq" placeholder="Search: cash app, zelle, 1200…" autocomplete="off">
     <label class="sr" for="period">Period</label>
     <select id="period"></select>
     <button class="btn ghost" id="undobtn" title="Undo the last change (Ctrl+Z)" disabled>↶ Undo</button>
@@ -79,7 +81,7 @@
   <section class="band txsec" id="txsec">
     <div class="ph"><h2>Transactions</h2><span class="hint" id="txcount"></span></div>
     <div class="toolbar">
-      <input type="search" id="q" placeholder="Search descriptions, notes, amounts" aria-label="Search">
+      <input type="search" id="q" placeholder="Search names, payees, notes, amounts" aria-label="Search">
       <select id="fcat" aria-label="Category filter"></select>
       <select id="facct" aria-label="Account filter"></select>
       <button class="btn ghost w" id="addtx">Add transaction</button>

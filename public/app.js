@@ -230,19 +230,43 @@ function renderFilters() {
   $('#bulkcat').innerHTML = catOptions('');
 }
 
+// Search ignores capitals, spaces and punctuation ("cashapp" finds "CASH APP*JOHN"), and every
+// word has to match somewhere: description, payee, note, category, account, check number or amount.
+const squash = s => String(s || '').toLowerCase().replace(/[^a-z0-9.]+/g, '');
+const searchText = t => squash([t.description, t.payee, t.note, t.category, t.account, t.check_no && `check${t.check_no}`].join(' '));
+function matches(t, words) {
+  if (!words.length) return true;
+  const text = searchText(t), amt = Math.abs(t.amount).toFixed(2);
+  return words.every(w => {
+    const n = w.replace(/[$,]/g, '');
+    if (/^\d+(\.\d{1,2})?$/.test(n) && (amt === Number(n).toFixed(2) || amt.startsWith(n))) return true;
+    return text.includes(squash(w));
+  });
+}
+const searchWords = () => S.q.trim().split(/\s+/).filter(Boolean);
+// While searching, look through every month unless "only this period" is ticked.
+const searchAll = () => searchWords().length && !S.qPeriod;
+
 function filtered() {
-  const q = S.q.trim().toLowerCase();
+  const words = searchWords();
   if (S.only) return S.data.transactions.filter(t => S.only.has(t.id));
-  return S.data.transactions.filter(t => inPeriod(t) && (!S.cat || t.category === S.cat) && (!S.acct || t.account === S.acct) &&
-    (!q || t.description.toLowerCase().includes(q) || t.note.toLowerCase().includes(q) || Math.abs(t.amount).toFixed(2).includes(q)));
+  return S.data.transactions.filter(t => (searchAll() || inPeriod(t)) && (!S.cat || t.category === S.cat) && (!S.acct || t.account === S.acct) && matches(t, words));
 }
 
 function renderTable() {
   const rows = filtered();
   const shown = rows.slice(0, S.lim);
   const sum = rows.reduce((a, t) => a + t.amount, 0);
-  $('#txcount').innerHTML = `${rows.length.toLocaleString()} shown, totalling ${esc(fmt(sum))}${S.cat ? ` in ${esc(S.cat)}` : ''}${S.only ? ` · only ${esc(S.onlyLabel)} <button class="notebtn" id="clearonly">show all</button>` : ''}`;
+  const outSum = rows.filter(t => t.amount < 0).reduce((a, t) => a - t.amount, 0), inSum = rows.filter(t => t.amount > 0).reduce((a, t) => a + t.amount, 0);
+  $('#txcount').innerHTML = searchWords().length && !S.only
+    ? `<b>${rows.length.toLocaleString()} match${rows.length === 1 ? '' : 'es'} for “${esc(S.q.trim())}”</b>: ${esc(fmt0(outSum))} out, ${esc(fmt0(inSum))} in · ${searchAll() ? 'all months' : 'this period only'}
+       <label class="qper"><input type="checkbox" id="qper" ${S.qPeriod ? 'checked' : ''}> only this period</label>
+       ${can('write') && rows.length > shown.length || can('write') && rows.length > 1 ? `<button class="notebtn" id="selall">select all ${rows.length.toLocaleString()}</button>` : ''}<button class="notebtn" id="clearq">clear search</button>`
+    : `${rows.length.toLocaleString()} shown, totalling ${esc(fmt(sum))}${S.cat ? ` in ${esc(S.cat)}` : ''}${S.only ? ` · only ${esc(S.onlyLabel)} <button class="notebtn" id="clearonly">show all</button>` : ''}`;
   $('#clearonly')?.addEventListener('click', () => { S.only = null; render(); });
+  $('#qper')?.addEventListener('change', e => { S.qPeriod = e.target.checked; S.lim = 200; renderTable(); });
+  $('#selall')?.addEventListener('click', () => { rows.forEach(t => S.sel.add(t.id)); renderTable(); });
+  $('#clearq')?.addEventListener('click', () => setSearch(''));
   const dfmt = d => { const [y, m, dd] = d.split('-'); return `${MONTHS[+m - 1].slice(0, 3)} ${+dd}${S.period === 'all' || S.period.length === 4 ? ', ' + y : ''}`; };
   $('#tx tbody').innerHTML = shown.map(t => `<tr data-id="${esc(t.id)}">
     <td class="ck">${can('write') ? `<input type="checkbox" class="rowck" ${S.sel.has(t.id) ? 'checked' : ''} aria-label="Select">` : ''}</td>
@@ -316,7 +340,19 @@ $('#bulkdel').onclick = async () => {
 };
 
 $('#period').onchange = e => { S.period = e.target.value; S.lim = 200; render(); };
-$('#q').oninput = e => { S.q = e.target.value; S.lim = 200; renderTable(); };
+function setSearch(q, jump) {
+  S.q = q; S.lim = 200;
+  $('#q').value = q; $('#topq').value = q;
+  if (location.hash && location.hash !== '#overview') location.hash = '#overview';
+  renderTable();
+  if (jump) $('#txsec').scrollIntoView({ behavior: 'smooth', block: 'start' });
+}
+$('#q').oninput = e => setSearch(e.target.value);
+let topTimer;
+$('#topq').oninput = e => { clearTimeout(topTimer); topTimer = setTimeout(() => setSearch(e.target.value, true), 250); };
+$('#topq').onkeydown = e => { if (e.key === 'Enter') { clearTimeout(topTimer); setSearch(e.target.value, true); } if (e.key === 'Escape') setSearch(''); };
+// "/" jumps to the search bar, as on most sites.
+addEventListener('keydown', e => { if (e.key === '/' && !/^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement?.tagName) && !$('#dlg').open) { e.preventDefault(); $('#topq').focus(); } });
 $('#fcat').onchange = e => { S.cat = e.target.value; S.lim = 200; renderBuckets(); renderTable(); };
 $('#facct').onchange = e => { S.acct = e.target.value; S.lim = 200; renderTable(); };
 $('#more').onclick = () => { S.lim += 300; renderTable(); };
@@ -615,7 +651,8 @@ async function openBook(id) {
   ctx.book = pick || null;
   ctx.role = pick?.role || 'viewer';
   if (pick) localStorage.setItem('ledger.book', pick.id);
-  S.period = ''; S.cat = ''; S.acct = ''; S.q = ''; S.sel.clear();
+  S.period = ''; S.cat = ''; S.acct = ''; S.q = ''; S.qPeriod = false; S.sel.clear();
+  $('#q').value = ''; $('#topq').value = '';
   renderSwitcher();
   if (ctx.book) await load();
   route();
