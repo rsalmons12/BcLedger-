@@ -653,3 +653,103 @@ test('a whole year: write-off hints, the write-off report and one Excel sheet pe
   const P = `/api/b/${(await a('/api/me')).data.books.find(b => b.kind === 'personal')?.id}`;
   if (!P.endsWith('undefined')) assert.ok((await a(`${P}/data`)).data.transactions.every(t => !t.wo));
 });
+
+// The names of the files in a ZIP, from its central directory.
+function zipNames(buf) {
+  const end = buf.lastIndexOf(Buffer.from([0x50, 0x4b, 0x05, 0x06]));
+  let p = buf.readUInt32LE(end + 16);
+  const names = [];
+  for (let i = 0; i < buf.readUInt16LE(end + 10); i++) {
+    const n = buf.readUInt16LE(p + 28), x = buf.readUInt16LE(p + 30), c = buf.readUInt16LE(p + 32);
+    names.push(buf.subarray(p + 46, p + 46 + n).toString('utf8'));
+    p += 46 + n + x + c;
+  }
+  return names;
+}
+// One file's contents, by name.
+async function zipText(buf, name) {
+  const { inflateRawSync } = await import('node:zlib');
+  let p = 0;
+  while (buf.readUInt32LE(p) === 0x04034b50) {
+    const method = buf.readUInt16LE(p + 8), size = buf.readUInt32LE(p + 18), n = buf.readUInt16LE(p + 26), x = buf.readUInt16LE(p + 28);
+    const start = p + 30 + n + x, data = buf.subarray(start, start + size);
+    if (buf.subarray(p + 30, p + 30 + n).toString('utf8') === name) return (method ? inflateRawSync(data) : data).toString('utf8');
+    p = start + size;
+  }
+  return null;
+}
+
+test('the CPA package, W-9s, statements, and closing the year', { skip }, async () => {
+  const a = S.a;
+  await a('/api/books', { json: { name: 'Close Co' } });
+  const id = (await a('/api/me')).data.books.find(b => b.name === 'Close Co').id, B = `/api/b/${id}`;
+  const csv = ['Date,Description,Amount', '2025-03-01,STRIPE TRANSFER,9000', '2025-03-05,ZELLE TO JOHN SMITH,-2500', '2025-03-09,STAPLES 0042,-120',
+    '2025-06-01,CHECK 101,-700', '2025-12-30,STAPLES 0042,-80'].join('\n');
+  const form = new FormData(); form.append('files', new Blob([csv]), 'checking 2025.csv');
+  const files = (await a(`${B}/preview`, { form })).data.files;
+  const imp = (await a(`${B}/import`, { json: { files } })).data;
+  // The statement itself is kept (once, however often it's sent).
+  for (let i = 0; i < 2; i++) {
+    const sf = new FormData(); sf.append('account', 'checking'); sf.append('year', '2025'); sf.append('files', new Blob([csv]), 'checking 2025.csv');
+    assert.equal((await a(`${B}/statements`, { form: sf })).data.kept, i ? 0 : 1);
+  }
+  assert.equal((await a(`${B}/attachments`)).data.attachments.length, 0, 'statements are not listed with receipts');
+  let tx = (await a(`${B}/data`)).data.transactions;
+  const staples = tx.find(t => t.date === '2025-03-09');
+  const rf = new FormData(); rf.append('transaction_id', staples.id); rf.append('files', new Blob(['%PDF-1.4 receipt']), 'scan.pdf');
+  await a(`${B}/attachments`, { form: rf });
+  const t99 = (await a(`${B}/reports/1099?year=2025`)).data;
+  const john = t99.vendors.find(v => /john smith/i.test(v.name));
+  assert.ok(john.needs);
+  const wf = new FormData(); wf.append('key', john.key); wf.append('name', john.name); wf.append('file', new Blob(['%PDF-1.4 w9']), 'w9.pdf');
+  assert.equal((await a(`${B}/vendors/w9`, { form: wf })).status, 200);
+  const after = (await a(`${B}/reports/1099?year=2025`)).data.vendors.find(v => v.key === john.key);
+  assert.ok(after.w9 && after.w9file, 'W-9 is on file');
+
+  const zip = await a(`${B}/reports/year-end?year=2025&format=zip`);
+  assert.equal(zip.status, 200);
+  assert.match(zip.headers.get('content-type'), /zip/);
+  const names = zipNames(zip.buf);
+  assert.ok(names.includes('Read me first.txt'));
+  assert.ok(names.includes('Close Co 2025 books.xlsx'));
+  assert.ok(names.includes('1099s.csv'));
+  assert.ok(names.includes('Receipts/2025-03/2025-03-09 STAPLES 0042 120.00.pdf'), names.join(' | '));
+  assert.ok(names.includes('Statements/checking/checking 2025.csv'));
+  assert.ok(names.some(n => /^W-9s\/John Smith\.pdf$/i.test(n)), names.join(' | '));
+  const note = await zipText(zip.buf, 'Read me first.txt');
+  assert.match(note, /NOT closed/, 'the cover note says the year is still open');
+  assert.match(note, /Net profit/);
+  assert.match(await zipText(zip.buf, '1099s.csv'), /John Smith,1099-NEC,1 Nonemployee compensation,2500\.00/i);
+
+  // Close 2025: no more changes to it, but notes and check clearing still work.
+  assert.equal((await a(`${B}/close`, { json: { year: 2099 } })).status, 400, "a year that isn't over can't be closed");
+  assert.equal((await a(`${B}/close`, { json: { year: 2025 } })).status, 200);
+  const st = (await a(`${B}/reports/year-end?year=2025`)).data;
+  assert.equal(st.closedThrough, '2025-12-31');
+  assert.ok(st.closed);
+  const patch = await a(`${B}/transactions/${staples.id}`, { method: 'PATCH', json: { category: 'Supplies' } });
+  assert.equal(patch.status, 409);
+  assert.match(patch.data.error, /closed through December 31, 2025/);
+  assert.equal((await a(`${B}/transactions/${staples.id}`, { method: 'PATCH', json: { note: 'printer paper' } })).status, 200);
+  assert.equal((await a(`${B}/transactions/bulk`, { json: { ids: [staples.id], remove: true } })).status, 409);
+  assert.equal((await a(`${B}/imports/${imp.summary[0].importId}`, { method: 'DELETE' })).status, 409);
+  assert.equal((await a(`${B}/transactions`, { json: { date: '2025-05-05', description: 'Cash', amount: -10 } })).status, 409);
+  // Learning a merchant doesn't touch the closed year.
+  const later = new FormData(); later.append('files', new Blob(['Date,Description,Amount\n2025-11-02,STAPLES 0042,-15\n2026-01-04,STAPLES 0042,-60\n']), 'checking 2026-01.csv');
+  const r2 = (await a(`${B}/import`, { json: { files: (await a(`${B}/preview`, { form: later })).data.files } })).data;
+  assert.deepEqual([r2.summary[0].added, r2.summary[0].locked], [1, 1], 'the 2025 line is left out');
+  const jan = (await a(`${B}/data`)).data.transactions.find(t => t.date === '2026-01-04');
+  const learn = await a(`${B}/transactions/${jan.id}`, { method: 'PATCH', json: { category: 'Supplies' } });
+  assert.equal(learn.status, 200);
+  tx = (await a(`${B}/data`)).data.transactions;
+  assert.equal(tx.find(t => t.date === '2025-12-30').category, 'Office expense', 'closed year unchanged');
+  assert.match(await zipText((await a(`${B}/reports/year-end?year=2025&format=zip`)).buf, 'Read me first.txt'), /CLOSED through 2025-12-31/);
+
+  assert.equal((await a(`${B}/reopen`, { json: { year: 2025 } })).status, 200);
+  assert.equal((await a(`${B}/reports/year-end?year=2025`)).data.closedThrough, null);
+  assert.equal((await a(`${B}/transactions/${staples.id}`, { method: 'PATCH', json: { category: 'Supplies' } })).status, 200);
+
+  // A business with a closed year can still be deleted.
+  await a(`${B}/close`, { json: { year: 2025 } });
+  assert.equal((await a(B, { method: 'DELETE', json: { confirm: 'Close Co' } })).status, 200);
+});

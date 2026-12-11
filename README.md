@@ -74,7 +74,18 @@ The files in `samples/` are fake statements to try it with.
 
 ## For your accountant
 
-The **Reports** tab starts with a year-end checklist and a **Download year-end package** button. The package is one Excel file with a summary, profit & loss by month, Schedule C totals, every transaction (with its tax line and receipt), uncategorized items, the check register, invoices and what was owed at December 31, the 1099 list and the receipt files. You can also add your CPA under Business & people with **Viewer** access.
+When the year is over, **Reports → For your accountant → Download CPA package** gives you one ZIP file to send your CPA so they can file:
+
+- **Read me first.txt**: income, deductions and net profit, what's in the package, each account and any missing months, what's still open, and what the CPA needs to decide (items marked "Ask your CPA" or "Could be personal").
+- **The books workbook** (described below).
+- **Receipts/**, one folder per month, each file named by date, payee and amount.
+- **Statements/**, the bank and card statement files you uploaded, by account. Ledger keeps a copy of each statement you import from now on.
+- **W-9s/**, for payees on the 1099 list. Use **attach W-9** on the 1099 list to add them. W-9s aren't sent to Claude.
+- **1099s.csv**: every payee over the threshold with form, box and amount, ready for 1099 software.
+
+**Closing a year**: once your CPA has the package, **Close 2025** (owner or manager) locks it. Nothing dated in that year or before can be added, taken out or recategorized, so the books keep matching what was filed; notes and check clearing still work, and statements uploaded later skip lines from the closed year. **Reopen** undoes it.
+
+**Excel only** downloads just the workbook. The workbook has a summary, profit & loss by month, Schedule C totals, every transaction (with its tax line and receipt), uncategorized items, the check register, invoices and what was owed at December 31, the 1099 list and the receipt files. You can also add your CPA under Business & people with **Viewer** access.
 
 The checklist flags what's left to do: transactions without a category, months with no statement, bank checks with no payee, uncashed checks, payees who need a 1099 or a W-9, and expenses of $75 or more without a receipt.
 

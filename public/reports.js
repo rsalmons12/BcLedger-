@@ -1,5 +1,5 @@
 // Profit & Loss and the Schedule C tax summary.
-import { $, $$, esc, fmt, monthName, api, B, can, toast } from './lib.js';
+import { $, $$, esc, fmt, monthName, api, B, can, toast, dialog, closeDialog } from './lib.js';
 
 const y = new Date().getFullYear();
 const pad = n => String(n).padStart(2, '0');
@@ -22,9 +22,11 @@ export async function show(el, opts = {}) {
     <div class="panel cpa" id="sec-cpa">
       <div class="ph"><h2>For your accountant</h2>
         <span class="dl"><select id="tyear" aria-label="Tax year">${[-1, 0, 1, 2, 3].map(i => y - i).map(v => `<option${String(v) === st.year ? ' selected' : ''}>${v}</option>`).join('')}</select>
-        <a class="btn primary" id="yepkg">Download year-end package</a></span></div>
-      <p class="hint">One Excel file with the profit &amp; loss, Schedule C summary, every transaction, checks, invoices, 1099 list and receipts. Send it to your CPA,
-        or <a href="#settings">give them their own login</a> with "Viewer" access so they can look for themselves.</p>
+        <a class="btn primary" id="yezip">Download CPA package</a><a class="btn ghost" id="yepkg">Excel only</a></span></div>
+      <p class="hint">When the year is over, download the CPA package and send it to your accountant to file. It's one ZIP file with: a workbook (profit &amp; loss, Schedule C totals, every transaction,
+        checks, invoices, 1099 list), your receipts sorted by month, your bank and card statements, W-9s, a 1099 list for tax software, and a cover note saying what's still open.
+        Or <a href="#settings">give your CPA their own login</a> with "Viewer" access.</p>
+      <div id="closeline"></div>
       <div id="ready"></div>
     </div>
     <div class="panel">
@@ -59,6 +61,7 @@ export async function show(el, opts = {}) {
     $('#t99csv', el).href = B(`/reports/1099?year=${st.year}&format=csv`);
     $('#woxlsx', el).href = B(`/reports/writeoffs?year=${st.year}&format=xlsx`);
     $('#yepkg', el).href = B(`/reports/year-end?year=${st.year}&format=xlsx`);
+    $('#yezip', el).href = B(`/reports/year-end?year=${st.year}&format=zip`);
   };
   $('#rpreset', el).onchange = e => { st.preset = e.target.value; if (PRESETS[st.preset]) [st.from, st.to] = PRESETS[st.preset]; sync(); pnl(el); };
   $('#rfrom', el).onchange = e => { st.from = e.target.value; st.preset = 'Custom'; $('#rpreset', el).value = 'Custom'; sync(); pnl(el); };
@@ -116,6 +119,35 @@ async function ready(el) {
       <div><b>${esc(i.title)}</b>${i.detail ? `<div class="sub">${esc(i.detail)}</div>` : ''}</div>
       ${!i.ok && i.link ? `<a href="${i.link}">${i.link === '#reports/1099' ? 'See list' : 'Fix'}</a>` : ''}</li>`).join('')}</ul>`;
   $$('#ready a[href="#reports/1099"]', el).forEach(a => a.onclick = e => { e.preventDefault(); $('#sec-1099', el).scrollIntoView({ behavior: 'smooth' }); });
+  closeLine(el, r);
+}
+
+// Closing the year locks it, so the numbers stay the ones the accountant filed.
+function closeLine(el, r) {
+  const over = `${r.year}-12-31` < new Date().toISOString().slice(0, 10);
+  const box = $('#closeline', el);
+  const edit = can('settings');
+  if (r.closed) {
+    box.innerHTML = `<p class="closed"><span class="state paid">Closed</span> ${r.year} was closed on ${new Date(r.closed.closed_at).toLocaleDateString()}${r.closed.closed_by ? ` by ${esc(r.closed.closed_by)}` : ''}.
+      Nothing dated in ${r.year} or before can be added, taken out or recategorized.${edit ? ' <button class="btn sm ghost" id="reopen">Reopen</button>' : ''}</p>`;
+    $('#reopen', el)?.addEventListener('click', () => {
+      const d = dialog(`<h2>Reopen ${r.year}?</h2>
+        <p>You'll be able to change ${r.year} again${r.closedThrough > `${r.year}-12-31` ? ', and the years after it' : ''}. If your CPA has already filed, any change means the books no longer match the return: tell your CPA.</p>
+        <div class="actions"><button class="btn ghost" data-close>Cancel</button><button class="btn primary" id="doreopen">Reopen ${r.year}</button></div>`);
+      $('#doreopen', d).onclick = async () => { try { await api(B('/reopen'), { json: { year: r.year } }); closeDialog(); toast(`${r.year} is open again.`); ready(el); } catch (e) { toast(e.message); } };
+    });
+    return;
+  }
+  if (!over) { box.innerHTML = `<p class="hint">When ${r.year} is over and your CPA has the package, close the year here so nothing in it changes by accident.</p>`; return; }
+  box.innerHTML = `<p class="closed"><span class="state">Open</span> ${r.year} is over but still open. Once your CPA has the package, close it so the numbers can't change by accident.${edit ? ` <button class="btn sm" id="close">Close ${r.year}</button>` : ''}</p>`;
+  $('#close', el)?.addEventListener('click', () => {
+    const d = dialog(`<h2>Close ${r.year}?</h2>
+      <p>Nothing dated in ${r.year} or before can be added, taken out or recategorized after this, so the books stay the way your CPA got them. Notes and check clearing still work.
+        Statements uploaded later skip ${r.year} lines. You can reopen it any time.</p>
+      ${r.ready ? '' : '<p class="warnline">The checklist above still has things to finish. You can close anyway.</p>'}
+      <div class="actions"><button class="btn ghost" data-close>Cancel</button><button class="btn primary" id="doclose">Close ${r.year}</button></div>`);
+    $('#doclose', d).onclick = async () => { try { await api(B('/close'), { json: { year: r.year } }); closeDialog(); toast(`${r.year} is closed.`); ready(el); } catch (e) { toast(e.message); } };
+  });
 }
 
 // Who may need a 1099, and whether their W-9 is in.
@@ -165,7 +197,8 @@ async function t99(el) {
             <option value="auto"${v.status === 'auto' ? ' selected' : ''}>Ledger decides</option>
             <option value="exempt"${v.status === 'exempt' ? ' selected' : ''}>Not needed (corporation)</option>
             <option value="track"${v.status === 'track' ? ' selected' : ''}>Count all their payments</option></select>` : esc({ auto: 'Ledger decides', exempt: 'Not needed', track: 'Count all payments' }[v.status])}</td>
-        <td>${edit ? `<label class="w9"><input type="checkbox" data-w9${v.w9 ? ' checked' : ''}> Received</label>` : v.w9 ? 'Received' : '<span class="hint">No</span>'}</td>
+        <td>${v.w9file ? `<a href="${B(`/attachments/${v.w9file}/file`)}" target="_blank" rel="noopener">W-9 on file</a>` : edit ? `<label class="w9"><input type="checkbox" data-w9${v.w9 ? ' checked' : ''}> Received</label>` : v.w9 ? 'Received' : '<span class="hint">No</span>'}
+          ${edit ? `<button class="notebtn" data-w9up>${v.w9file ? 'replace' : 'attach W-9'}</button>` : ''}</td>
       </tr>`).join('') || `<tr><td colspan="8" class="hint">No checks, Zelle or app payments, and no payments to contractors, lawyers, repair companies or landlords in ${r.year}.</td></tr>`}</tbody>
     </table></div>`;
   const save = async (tr, body) => {
@@ -173,4 +206,16 @@ async function t99(el) {
   };
   $$('#t99 [data-status]', el).forEach(s => s.onchange = () => save(s.closest('tr'), { status: s.value }));
   $$('#t99 [data-w9]', el).forEach(c => c.onchange = () => save(c.closest('tr'), { w9: c.checked }));
+  // Attach the W-9 file itself; it goes in the CPA package.
+  $$('#t99 [data-w9up]', el).forEach(b => b.onclick = () => {
+    const tr = b.closest('tr'), inp = document.createElement('input');
+    inp.type = 'file'; inp.accept = '.pdf,image/*';
+    inp.onchange = async () => {
+      if (!inp.files[0]) return;
+      const fd = new FormData();
+      fd.append('key', tr.dataset.key); fd.append('name', tr.querySelector('th').firstChild.textContent.trim()); fd.append('file', inp.files[0]);
+      try { await api(B('/vendors/w9'), { method: 'POST', body: fd }); toast('W-9 saved. It goes in the CPA package.'); await Promise.all([t99(el), ready(el)]); } catch (e) { toast(e.message); }
+    };
+    inp.click();
+  });
 }

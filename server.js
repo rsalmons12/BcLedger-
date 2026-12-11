@@ -61,6 +61,8 @@ export function createApp(pool) {
 
   app.use('/api', (req, res) => res.status(404).json({ error: 'Not found' }));
   app.use((err, req, res, next) => {
+    // The database refuses changes to a closed year; say so plainly.
+    if (err.code === 'P0001' && /^Ledger: /.test(err.message || '')) return res.status(409).json({ error: err.message.replace(/^Ledger: /, '') });
     if (!err.expose) console.error(err);
     const status = err.status || (err.code === 'LIMIT_FILE_SIZE' ? 413 : 500);
     res.status(status).json({ error: status === 413 ? 'That file is too large.' : err.expose ? err.message : 'Something went wrong on the server.' });

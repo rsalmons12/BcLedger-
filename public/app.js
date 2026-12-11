@@ -118,7 +118,7 @@ async function fileTx(id, cat) {
       ...(pat ? [{ label: 'Just this one', run: async () => { await forget(); await load(); toast(`Only this one is ${cat}.`); } }] : []),
       { label: 'Undo', run: async () => { await forget(); await api(B('/transactions/restore'), { json: { rows: before } }); await load(); toast('Undone.'); } },
     ], 12000);
-  } catch (err) { toast(err.message); }
+  } catch (err) { toast(err.message); load(); }
 }
 
 function renderBuckets() {
@@ -464,9 +464,14 @@ function showImport(redraw) {
 $('#importdlg').addEventListener('close', async () => {
   if ($('#importdlg').returnValue !== 'ok') return;
   const files = pending.filter(f => !f.error && f.rows.length).map(({ file, columns, sample, map, start, open, ...f }) => f);
+  // The original files are kept for the accountant's package.
+  const originals = pending.filter(f => !f.error && f.rows.length && f.file)
+    .map(f => ({ file: f.file, account: f.account, year: f.rows.map(x => x.date).sort().pop()?.slice(0, 4) }));
   pending = [];
   try {
     const r = await api(B('/import'), { json: { files } });
+    keepStatements(originals, r.summary);
+    const locked = r.summary.reduce((a, s) => a + (s.locked || 0), 0);
     const added = r.summary.reduce((a, s) => a + s.added, 0), skipped = r.summary.reduce((a, s) => a + s.skipped, 0), cleared = r.summary.reduce((a, s) => a + (s.cleared || 0), 0);
     // One month: open it. Several: open the year (or all time if it spans years), and the Month by month table shows each.
     const ms = [...new Set(files.flatMap(f => f.rows.map(x => x.date.slice(0, 7))))].sort();
@@ -474,12 +479,22 @@ $('#importdlg').addEventListener('close', async () => {
     await load();
     const todo = review.count(S.data);
     const ids = r.summary.map(s => s.importId).filter(Boolean);
-    toast(`Imported ${added.toLocaleString()} transaction${added === 1 ? '' : 's'}${skipped ? `, skipped ${skipped} already here` : ''}${cleared ? `, and marked ${cleared} check${cleared === 1 ? '' : 's'} from the register as cleared` : ''}.${r.claude?.sorted ? ` Claude sorted ${r.claude.sorted}.` : ''} ${todo ? `${todo} to review, everything else is filed.` : 'Everything is filed.'}`, [
+    toast(`Imported ${added.toLocaleString()} transaction${added === 1 ? '' : 's'}${skipped ? `, skipped ${skipped} already here` : ''}${cleared ? `, and marked ${cleared} check${cleared === 1 ? '' : 's'} from the register as cleared` : ''}.${locked ? ` Left out ${locked} dated in a closed year.` : ''}${r.claude?.sorted ? ` Claude sorted ${r.claude.sorted}.` : ''} ${todo ? `${todo} to review, everything else is filed.` : 'Everything is filed.'}`, [
       ...(todo ? [{ label: 'Review', run: () => $('#review').scrollIntoView({ behavior: 'smooth' }) }] : []),
       ...(ids.length ? [{ label: 'Undo', run: async () => { for (const id of ids) await api(B('/imports/' + id), { method: 'DELETE' }); await load(); toast('Import undone.'); } }] : []),
     ], 15000);
   } catch (e) { toast(e.message); }
 });
+
+// Save the statement files themselves, one at a time, in the background.
+async function keepStatements(originals, summary) {
+  const done = new Set(summary.filter(s => s.added || s.skipped || s.cleared).map(s => s.name));
+  for (const o of originals.filter(o => done.has(o.file.name))) {
+    const fd = new FormData();
+    fd.append('account', o.account); fd.append('year', o.year || ''); fd.append('files', o.file);
+    await api(B('/statements'), { method: 'POST', body: fd }).catch(() => {});
+  }
+}
 
 $('#file').onchange = e => readFiles(e.target.files);
 let dragDepth = 0;

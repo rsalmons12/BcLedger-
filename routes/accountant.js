@@ -1,7 +1,10 @@
 // For the accountant: 1099 tracking and the year-end package.
 import { Router } from 'express';
 import { merchantKey, payeeName, normalize, ZELLE, PAY_APP } from '../lib/categorize.js';
-import { sendXLSX } from '../lib/table.js';
+import multer from 'multer';
+import { sendXLSX, buildXLSX } from '../lib/table.js';
+import { zipStream, safeName } from '../lib/zip.js';
+import { need } from '../lib/access.js';
 import { checkNumber, sendCSV } from './ledger.js';
 import { invoiceStatus } from './invoices.js';
 import { writeOff, WRITEOFF_LABELS } from '../lib/writeoff.js';
@@ -46,7 +49,8 @@ export function accountantRoutes(pool, reports) {
     const [rows, settings] = await Promise.all([
       all(`SELECT account, description, payee, check_no, category, -amount::float AS paid FROM transactions
         WHERE book_id = $1 AND date BETWEEN $2 AND $3 AND amount < 0 AND NOT voided`, [bookId, `${year}-01-01`, `${year}-12-31`]),
-      all('SELECT key, status, w9 FROM vendors WHERE book_id = $1', [bookId]),
+      all(`SELECT v.key, v.status, v.w9, (SELECT MAX(a.id) FROM attachments a WHERE a.book_id = v.book_id AND a.vendor_key = v.key) AS w9file
+        FROM vendors v WHERE v.book_id = $1`, [bookId]),
     ]);
     const set = Object.fromEntries(settings.map(s => [s.key, s]));
     const limit = threshold1099(year);
@@ -78,7 +82,7 @@ export function accountantRoutes(pool, reports) {
       const over = nec >= limit || g.misc >= limit;
       const forms = [nec >= limit && '1099-NEC', g.misc >= limit && '1099-MISC'].filter(Boolean);
       return { key: g.key, name: g.name, nec: g.nec, misc: g.misc, app: g.app, card: g.card, total: r2(nec + g.misc), count: g.count, categories: [...g.categories],
-        methods: [...g.methods], status: s.status, w9: s.w9, needs: over && s.status !== 'exempt', forms };
+        methods: [...g.methods], status: s.status, w9: s.w9, w9file: s.w9file || null, needs: over && s.status !== 'exempt', forms };
     }).sort((a, b) => b.needs - a.needs || b.total - a.total);
     return { year, threshold: limit, vendors, unnamedChecks: unnamed,
       needCount: vendors.filter(v => v.needs).length, missingW9: vendors.filter(v => v.needs && !v.w9).length };
@@ -182,7 +186,7 @@ export function accountantRoutes(pool, reports) {
         detail: unkeyed ? 'The bank only shows the check number. Key in who it was written to so it lands in the right category and on the 1099 list.' : '', link: '#checks' },
       { key: 'outstanding', ok: !outst.n, info: true, title: outst.n ? `${outst.n} check${outst.n === 1 ? '' : 's'} written but not cashed by Dec 31` : 'No uncashed checks',
         detail: outst.n ? `${usd(outst.total)}. Your accountant will want this for the bank reconciliation.` : '', link: '#checks' },
-      { key: '1099', ok: !v.missingW9, title: v.needCount ? `${v.needCount} payee${v.needCount === 1 ? '' : 's'} need a 1099${v.missingW9 ? `, ${v.missingW9} without a W-9 yet` : ''}` : 'No one needs a 1099 so far',
+      { key: '1099', ok: !v.missingW9, title: v.needCount ? `${v.needCount} payee${v.needCount === 1 ? ' needs' : 's need'} a 1099${v.missingW9 ? `, ${v.missingW9} without a W-9 yet` : ''}` : 'No one needs a 1099 so far',
         detail: v.needCount ? `1099s are due to the payee and the IRS by January 31. Threshold for ${year}: $${v.threshold.toLocaleString()}.` : '', link: '#reports/1099' },
       { key: 'receipts', ok: !noRcpt.n, info: true, title: noRcpt.n ? `${noRcpt.n} expense${noRcpt.n === 1 ? '' : 's'} of $75 or more without a receipt` : 'Receipts are attached to every expense of $75 or more',
         detail: noRcpt.n ? 'Not required for every expense, but receipts back up meals, travel, gifts and anything an auditor might ask about.' : '', link: '#documents' },
@@ -194,12 +198,148 @@ export function accountantRoutes(pool, reports) {
 
   r.get(`${B}/reports/year-end`, async (req, res) => {
     const year = yearOf(req.query.year);
-    if (req.query.format === 'xlsx') return packageXLSX(req, res, year);
-    res.json(await readiness(req.book.id, year));
+    if (req.query.format === 'xlsx') {
+      const p = await buildPackage(req, year);
+      return sendXLSX(res, `${req.book.name} year-end ${year}.xlsx`, p.sheets);
+    }
+    if (req.query.format === 'zip') return packageZip(req, res, year);
+    const [b] = await all('SELECT closed_through::text AS closed, closed_at, u.email AS closed_by FROM books b LEFT JOIN users u ON u.id = b.closed_by WHERE b.id = $1', [req.book.id]);
+    res.json({ ...(await readiness(req.book.id, year)), closed: b.closed && b.closed >= `${year}-12-31` ? b : null, closedThrough: b.closed });
   });
 
+  // Close the year: from now on nothing dated on or before Dec 31 of it can change
+  // (the database enforces it). Reopening is one click for an owner or manager.
+  r.post(`${B}/close`, need('settings'), async (req, res) => {
+    const year = yearOf(req.body?.year);
+    if (`${year}-12-31` >= new Date().toISOString().slice(0, 10)) return res.status(400).json({ error: `${year} isn't over yet.` });
+    await pool.query(`UPDATE books SET prior_closed = CASE WHEN closed_through < $2::date THEN closed_through ELSE prior_closed END,
+      closed_through = GREATEST(COALESCE(closed_through, $2::date), $2::date), closed_at = now(), closed_by = $3 WHERE id = $1`,
+    [req.book.id, `${year}-12-31`, req.user.id]);
+    res.json({ ok: true });
+  });
+  r.post(`${B}/reopen`, need('settings'), async (req, res) => {
+    const year = yearOf(req.body?.year);
+    // Reopening a year also reopens the years after it; an earlier close stays.
+    await pool.query(`UPDATE books SET closed_through = CASE WHEN prior_closed < $2::date THEN prior_closed END, prior_closed = NULL
+      WHERE id = $1 AND closed_through >= $2::date`, [req.book.id, `${year}-01-01`]);
+    res.json({ ok: true });
+  });
+
+  // A W-9 for a payee on the 1099 list. Not sent to Claude: it holds a tax ID.
+  const w9upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 20 * 1024 * 1024, files: 1 } });
+  r.post(`${B}/vendors/w9`, w9upload.single('file'), async (req, res) => {
+    const key = String(req.body?.key || '').trim().slice(0, 80);
+    if (!key || !req.file) return res.status(400).json({ error: 'Pick the W-9 file.' });
+    const filename = Buffer.from(req.file.originalname, 'latin1').toString('utf8').slice(0, 200) || 'W-9';
+    await pool.query(`INSERT INTO attachments (book_id, kind, filename, mime, size, data, note, uploaded_by, vendor_key)
+      VALUES ($1, 'document', $2, $3, $4, $5, $6, $7, $8)`,
+    [req.book.id, filename, req.file.mimetype || 'application/octet-stream', req.file.size, req.file.buffer, `W-9: ${String(req.body?.name || key).slice(0, 100)}`, req.user.id, key]);
+    await pool.query(`INSERT INTO vendors (book_id, key, w9) VALUES ($1, $2, true)
+      ON CONFLICT (book_id, key) DO UPDATE SET w9 = true, updated_at = now()`, [req.book.id, key]);
+    res.json({ ok: true });
+  });
+
+  // The original statement files from an import, kept for the package. Same file twice is kept once.
+  const stmtUpload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 30 * 1024 * 1024, files: 10 } });
+  r.post(`${B}/statements`, stmtUpload.array('files'), async (req, res) => {
+    const account = String(req.body?.account || '').trim().slice(0, 80);
+    const year = /^\d{4}$/.test(String(req.body?.year)) ? Number(req.body.year) : new Date().getFullYear();
+    if (!account) return res.status(400).json({ error: 'Which account?' });
+    let kept = 0;
+    for (const f of req.files || []) {
+      const filename = Buffer.from(f.originalname, 'latin1').toString('utf8').slice(0, 200) || 'statement';
+      const { rowCount } = await pool.query(`INSERT INTO attachments (book_id, kind, filename, mime, size, data, note, uploaded_by, statement_account, statement_year)
+        SELECT $1, 'document', $2, $3, $4, $5, $6, $7, $8, $9
+        WHERE NOT EXISTS (SELECT 1 FROM attachments WHERE book_id = $1 AND statement_account = $8 AND filename = $2 AND size = $4)`,
+      [req.book.id, filename, f.mimetype || 'application/octet-stream', f.size, f.buffer, `Statement: ${account}`, req.user.id, account, year]);
+      kept += rowCount;
+    }
+    res.json({ kept });
+  });
+
+  // Everything for the accountant in one ZIP: the workbook, receipts by month, statements,
+  // W-9s, a 1099 list for tax software and a cover note.
+  async function packageZip(req, res, year) {
+    const p = await buildPackage(req, year);
+    const b = req.book, bookId = b.id;
+    const [[bk], files] = await Promise.all([
+      all('SELECT closed_through::text AS closed FROM books WHERE id = $1', [bookId]),
+      all(`SELECT a.id, a.filename, a.kind, a.vendor_key, a.statement_account, a.note, a.created_at, t.date::text AS tx_date, t.description AS tx, t.payee, t.amount::float AS tx_amount
+        FROM attachments a LEFT JOIN transactions t ON t.book_id = a.book_id AND t.id = a.transaction_id
+        WHERE a.book_id = $1 AND (t.date BETWEEN $2 AND $3 OR a.vendor_key IS NOT NULL
+          OR (t.id IS NULL AND a.statement_account IS NOT NULL AND a.statement_year = $4)
+          OR (t.id IS NULL AND a.vendor_key IS NULL AND a.statement_account IS NULL AND EXTRACT(YEAR FROM a.created_at) = $4))
+        ORDER BY COALESCE(t.date, a.created_at::date), a.id`, [bookId, `${year}-01-01`, `${year}-12-31`, Number(year)]),
+    ]);
+    const need99 = new Set(p.v.vendors.filter(x => x.needs || x.w9).map(x => x.key));
+    const closed = bk.closed && bk.closed >= `${year}-12-31`;
+    const base = safeName(`${b.name} ${year}`);
+    res.setHeader('Content-Type', 'application/zip');
+    res.setHeader('Content-Disposition', `attachment; filename="${base.replace(/[^\w .-]+/g, '_')} CPA package.zip"`);
+    const z = zipStream(res);
+    const ext = f => (f.filename.match(/\.[a-z0-9]{1,5}$/i) || [''])[0].toLowerCase();
+    const counts = { receipts: 0, statements: 0, w9: 0, other: 0 };
+    const placed = [];
+    for (const f of files) {
+      let name;
+      if (f.vendor_key) {
+        if (!need99.has(f.vendor_key)) continue;
+        const v = p.v.vendors.find(x => x.key === f.vendor_key);
+        name = `W-9s/${safeName(v?.name || f.vendor_key)}${ext(f)}`; counts.w9++;
+      } else if (f.tx_date) {
+        name = `Receipts/${f.tx_date.slice(0, 7)}/${f.tx_date} ${safeName(f.payee || f.tx).slice(0, 50)} ${Math.abs(f.tx_amount).toFixed(2)}${ext(f)}`; counts.receipts++;
+      } else if (f.statement_account) {
+        name = `Statements/${safeName(f.statement_account)}/${safeName(f.filename)}`; counts.statements++;
+      } else {
+        name = `Other documents/${safeName(f.filename)}`; counts.other++;
+      }
+      const [{ data }] = await all('SELECT data FROM attachments WHERE id = $1', [f.id]); // one at a time, to keep memory low
+      placed.push(await z.add(name, data, new Date(f.created_at)));
+    }
+    const forms = p.v.vendors.filter(x => x.needs);
+    const csvCell = s => /[",\n]/.test(String(s)) ? `"${String(s).replace(/"/g, '""')}"` : String(s);
+    const csv = [['Payee', 'Form', 'Box', 'Amount', 'Paid by check, Zelle or bank', 'Paid by Cash App, Venmo or PayPal', 'W-9 on file', 'Categories'],
+      ...forms.flatMap(x => [
+        ...(x.forms.includes('1099-NEC') ? [[x.name, '1099-NEC', '1 Nonemployee compensation', r2(x.nec + x.app).toFixed(2), x.nec.toFixed(2), x.app.toFixed(2), x.w9 ? 'Yes' : 'No', x.categories.join('; ')]] : []),
+        ...(x.forms.includes('1099-MISC') ? [[x.name, '1099-MISC', '1 Rents', x.misc.toFixed(2), x.misc.toFixed(2), '0.00', x.w9 ? 'Yes' : 'No', x.categories.join('; ')]] : []),
+      ])].map(r => r.map(csvCell).join(',')).join('\r\n');
+    const todo = p.ready.items.filter(i => !i.ok && !i.info);
+    const notes = p.ready.items.filter(i => i.info && !i.ok);
+    const ask = p.toCheck.filter(t => t.wo === 'Ask your CPA');
+    const personal = p.toCheck.filter(t => t.wo === 'Could be personal');
+    const line = '-'.repeat(64);
+    const readme = [
+      `${b.legal_name || b.name}`, `Books for ${year}, prepared with Ledger on ${new Date().toISOString().slice(0, 10)}`,
+      ...(b.address ? [b.address.replace(/\n/g, ', ')] : []), line,
+      closed ? `These books are CLOSED through ${bk.closed}: the figures can't change unless the owner reopens the year.`
+        : 'These books are NOT closed yet, so figures may still change. Ask the owner to close the year once you have what you need.',
+      '', `Gross income:   ${usd(p.tax.grossIncome)}`, `Deductions:     ${usd(p.tax.deductions)}   (meals at 50%)`, `Net profit:     ${usd(p.tax.netProfit)}`,
+      '', 'IN THIS PACKAGE', line,
+      `${base} books.xlsx`, '  Summary, profit & loss by month, Schedule C totals by line, every transaction (category, tax line,',
+      '  write-off note, receipt), items still to sort, items to check, check register, invoices, 1099 list, file list.',
+      `Receipts/          ${counts.receipts} file(s), one folder per month, named date, payee, amount.`,
+      `Statements/        ${counts.statements} bank and card statement file(s) uploaded to Ledger, by account.`,
+      `W-9s/              ${counts.w9} W-9 form(s) for payees on the 1099 list.`,
+      `1099s.csv          ${forms.length} payee(s) at or over the $${p.v.threshold.toLocaleString()} threshold, with form, box and amount.`,
+      ...(counts.other ? [`Other documents/   ${counts.other} other file(s) uploaded in ${year}.`] : []),
+      '', 'ACCOUNTS', line, ...p.ready.accounts.map(a => `${a.account}: ${a.count} transactions${a.missing.length ? `; NO TRANSACTIONS in ${a.missing.map(m => MON[m - 1]).join(', ')}` : ', every month'}`),
+      '', 'STILL OPEN', line, ...(todo.length ? todo.map(i => `- ${i.title}${i.detail ? `. ${i.detail}` : ''}`) : ['- Nothing: every checklist item is done.']),
+      ...notes.map(i => `- Note: ${i.title}${i.detail ? `. ${i.detail}` : ''}`),
+      '', 'FOR THE ACCOUNTANT TO DECIDE', line,
+      `- ${ask.length} item(s) marked "Ask your CPA" (${usd(ask.reduce((s, t) => s - t.amount, 0))}): equipment that may need depreciating, loan payments, income tax payments.`,
+      `- ${personal.length} item(s) that could be personal (${usd(personal.reduce((s, t) => s - t.amount, 0))}).`,
+      '  Both are listed on the "Write-offs to check" sheet with Ledger\'s reason for each.',
+      '- Card and payment-app processors report their own payments (1099-K); see the 1099s sheet for how each payee was paid.',
+      '', 'Ledger keeps the books; it does not prepare or file tax returns or 1099s.',
+    ].join('\r\n');
+    await z.add('Read me first.txt', readme);
+    await z.add(`${base} books.xlsx`, await buildXLSX(p.sheets));
+    await z.add('1099s.csv', '\ufeff' + csv);
+    await z.end();
+  }
+
   // One workbook with everything the accountant usually asks for.
-  async function packageXLSX(req, res, year) {
+  async function buildPackage(req, year) {
     const bookId = req.book.id, from = `${year}-01-01`, to = `${year}-12-31`;
     const [ready, pnl, tax, v, txs, checks, invoices, files, cats] = await Promise.all([
       readiness(bookId, year), reports.pnl(bookId, from, to, 'month'), reports.taxSummary(bookId, year), vendors1099(bookId, year),
@@ -267,7 +407,7 @@ export function accountantRoutes(pool, reports) {
       { name: 'Receipts', rows: files, columns: [['File', 'filename', 34], ['Type', 'kind', 10], ['Uploaded', 'uploaded', 13], ['Transaction date', 'tx_date', 15], ['Transaction', 'tx', 40], ['Amount', 'tx_amount', 14]]
         .map(([header, key, width]) => ({ header, key, width, money: key === 'tx_amount', date: key === 'uploaded' || key === 'tx_date' })) },
     ];
-    await sendXLSX(res, `${b.name} year-end ${year}.xlsx`, sheets);
+    return { sheets, ready, tax, v, toCheck };
   }
 
   const txSheet = (name, rows, taxLine) => ({ name, rows: rows.map(t => ({ ...t, line: taxLine[t.category] || '' })),

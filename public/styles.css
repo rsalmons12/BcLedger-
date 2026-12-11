@@ -397,3 +397,4 @@ details.ifile>summary::before{content:"▸ ";color:var(--mute)}details.ifile[ope
 .errtag{color:var(--red)}
 details.ifile>summary.h{display:block}details.ifile>summary.h span{margin-left:8px}details.ifile:not([open]){padding:10px 14px}
 .wolist td.why{white-space:normal;min-width:20em}
+.closed{margin:0;display:flex;gap:8px;align-items:center;flex-wrap:wrap}.closed .state{margin-right:2px}

@@ -76,7 +76,8 @@ export function attachmentsRoutes(pool) {
 
   r.get(`${B}/attachments`, async (req, res) => {
     const params = [req.book.id];
-    let where = 'a.book_id = $1';
+    // Statement files kept for the accountant's package aren't listed with receipts.
+    let where = req.query.statements === '1' ? 'a.book_id = $1 AND a.statement_account IS NOT NULL' : 'a.book_id = $1 AND a.statement_account IS NULL';
     if (req.query.transaction_id) { params.push(String(req.query.transaction_id)); where += ` AND a.transaction_id = $${params.length}`; }
     if (KINDS.includes(req.query.kind)) { params.push(req.query.kind); where += ` AND a.kind = $${params.length}`; }
     if (req.query.unlinked === '1') where += ' AND a.transaction_id IS NULL';

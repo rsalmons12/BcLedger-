@@ -70,7 +70,9 @@ export function ledgerRoutes(pool, loadBook) {
   // Re-file everything nobody set by hand. Returns how many changed.
   async function refile(bookId, db = pool) {
     const [rules, names] = await Promise.all([orderedRules(bookId), categoryNames(bookId)]);
-    const { rows } = await db.query("SELECT id, account, description, amount, category, source, guess FROM transactions WHERE book_id = $1 AND source != 'manual' AND check_no IS NULL", [bookId]);
+    // A closed year stays as it was handed to the accountant.
+    const { rows } = await db.query(`SELECT id, account, description, amount, category, source, guess FROM transactions t WHERE book_id = $1 AND source != 'manual' AND check_no IS NULL
+      AND date > COALESCE((SELECT closed_through FROM books WHERE id = $1), '0001-01-01')`, [bookId]);
     const ids = [], cats = [], srcs = [], guesses = [];
     let moved = 0;
     for (const t of rows) {
@@ -169,12 +171,14 @@ export function ledgerRoutes(pool, loadBook) {
     const { rows: open } = await c.query(
       'SELECT id, check_no, amount FROM transactions WHERE book_id = $1 AND check_no IS NOT NULL AND cleared_on IS NULL AND NOT voided', [bookId]);
     const outstanding = new Map(open.map(t => [`${t.check_no.replace(/^0+/, '')}|${t.amount.toFixed(2)}`, t.id]));
-    let cleared = 0;
+    const { rows: [bk] } = await c.query('SELECT closed_through::text AS closed FROM books WHERE id = $1', [bookId]);
+    let cleared = 0, locked = 0;
     for (const x of rows.slice(0, 20000)) {
       const amount = Math.round(x.amount * 100) / 100;
       const date = String(x.date).slice(0, 10);
       if (!ISO.test(date) || !Number.isFinite(amount) || !amount) continue;
       const description = String(x.description || '').slice(0, 300) || '(no description)';
+      if (bk.closed && date <= bk.closed) { locked++; continue; } // that year is closed
       const no = checkNumber(description);
       const key = no && `${no}|${amount.toFixed(2)}`;
       if (key && outstanding.has(key)) {
@@ -193,14 +197,14 @@ export function ledgerRoutes(pool, loadBook) {
       cols.date.push(date); cols.description.push(description); cols.amount.push(amount);
       cols.category.push(f.category); cols.source.push(f.source); cols.guess.push(f.guess || null);
     }
-    if (!cols.id.length) return { added: 0, total: 0, ids: [], cleared };
+    if (!cols.id.length) return { added: 0, total: 0, ids: [], cleared, locked };
     const ins = await c.query(
       `INSERT INTO transactions (book_id, id, import_id, account, date, description, amount, category, source, guess)
        SELECT $1, v.id, $2, $3, v.d, v.descr, v.amt, v.cat, v.src, v.g
        FROM unnest($4::text[], $5::date[], $6::text[], $7::numeric[], $8::text[], $9::text[], $10::text[]) AS v(id, d, descr, amt, cat, src, g)
        ON CONFLICT (book_id, id) DO NOTHING RETURNING id`,
       [bookId, importId, account, cols.id, cols.date, cols.description, cols.amount, cols.category, cols.source, cols.guess]);
-    return { added: ins.rowCount, total: cols.id.length, ids: ins.rows.map(x => x.id), cleared };
+    return { added: ins.rowCount, total: cols.id.length, ids: ins.rows.map(x => x.id), cleared, locked };
   }
 
   // Step 2: save checked rows. Duplicates (same account, date, amount, description) are skipped.
@@ -215,10 +219,10 @@ export function ledgerRoutes(pool, loadBook) {
         const { rows: [imp] } = await c.query('INSERT INTO imports (book_id, filename, account, uploaded_by) VALUES ($1, $2, $3, $4) RETURNING id',
           [bookId, String(f.name || 'statement').slice(0, 200), account, req.user.id]);
         const rows = (Array.isArray(f.rows) ? f.rows : []).map(x => ({ ...x, amount: f.flip ? -x.amount : x.amount }));
-        const { added, total, cleared } = await insertRows(c, bookId, imp.id, account, rows, rules, names);
+        const { added, total, cleared, locked } = await insertRows(c, bookId, imp.id, account, rows, rules, names);
         if (added || cleared) await c.query('UPDATE imports SET added = $1, skipped = $2 WHERE id = $3', [added, total - added, imp.id]);
         else await c.query('DELETE FROM imports WHERE id = $1', [imp.id]);
-        out.push({ name: f.name, account, added, skipped: total - added, cleared, importId: added ? imp.id : null });
+        out.push({ name: f.name, account, added, skipped: total - added, cleared, locked, importId: added ? imp.id : null });
       }
       return out;
     });
