@@ -436,3 +436,8 @@ details.ifile>summary.h{display:block}details.ifile>summary.h span{margin-left:8
 .aboutpage{max-width:46em;display:flex;flex-direction:column;gap:12px}
 .aboutpage h2{margin-top:14px}
 .aboutpage ul{margin:0;padding-left:1.2em;display:grid;gap:6px}
+.suspect{border:2px solid var(--red)}
+.suspect .sline{display:flex;gap:14px;align-items:flex-start;justify-content:space-between;flex-wrap:wrap}
+.suspect .sline p{margin:0;max-width:62em}
+.suspect .btns{display:flex;gap:8px;flex-wrap:wrap}
+.suspectband{padding-bottom:0}

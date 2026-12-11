@@ -814,4 +814,7 @@ test('PDF check tables: two checks on one line become two checks', async () => {
   assert.deepEqual(rows.map(r => [r.date, r.description, r.amount]), [
     ['2026-07-09', 'CHECK 204', -1200], ['2026-07-23', 'CHECK 213', -3000], ['2026-07-11', 'CHECK 201', -600], ['2026-07-03', 'STARBUCKS #1234', 5.75]]);
   assert.equal(accountFromFile('7-26eStmt'), 'Bank account');
+  const bal = parsePDFLines(['Statement 07/01/26', '07/02 STRIPE TRANSFER 5,000.00', 'Daily ledger balance summary', '07/01 12,345.67 07/02 17,345.67', '07/31 13,145.67',
+    'Checks paid', '07/09 204* 1,200.00', '08/01 99,000.00 08/02 1,000.00']).rows;
+  assert.deepEqual(bal.map(r => r.description), ['STRIPE TRANSFER', 'CHECK 204'], 'balances are not transactions');
 });

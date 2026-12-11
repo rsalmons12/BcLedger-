@@ -8,12 +8,13 @@ import * as checks from './checks.js';
 import * as review from './review.js';
 import * as months from './months.js';
 import * as yearend from './yearend.js';
+import * as suspect from './suspect.js';
 
 const short = n => n < 0 ? '−' + short(-n) : Math.abs(n) >= 1000 ? '$' + (n / 1000).toFixed(Math.abs(n) >= 10000 ? 0 : 1).replace(/\.0$/, '') + 'k' : '$' + Math.round(n);
 const prevMonth = k => { let [y, m] = k.split('-').map(Number); m--; if (!m) { m = 12; y--; } return `${y}-${String(m).padStart(2, '0')}`; };
 const SRC = { rule: 'your rule', claude: 'Claude', final: 'Claude', manual: '', auto: '' };
 
-const S = { data: null, period: '', q: '', cat: '', acct: '', sel: new Set(), lim: 200, kinds: {} };
+const S = { data: null, period: '', q: '', cat: '', acct: '', sel: new Set(), lim: 200, kinds: {}, only: null, onlyLabel: '' };
 
 async function load() {
   S.data = await api(B('/data'));
@@ -48,7 +49,7 @@ function render() {
   $('#period').hidden = !has;
   renderPeriod(); renderDropSide();
   if (!has) return;
-  renderSummary(); renderReview(); renderMonthTable(); renderBuckets(); drawChart(); renderFilters(); renderTable(); renderAdmin();
+  renderSummary(); renderSuspect(); renderReview(); renderMonthTable(); renderBuckets(); drawChart(); renderFilters(); renderTable(); renderAdmin();
 }
 
 function renderPeriod() {
@@ -95,6 +96,21 @@ function renderSummary() {
     <div class="kpi"><div class="l">To review</div><div class="v">${todo}</div>${todo ? `<button id="showunc">Review them</button>` : '<span class="d">All filed</span>'}</div>`;
   const b = $('#showunc');
   if (b) b.onclick = () => $('#review').scrollIntoView({ behavior: 'smooth' });
+}
+
+function renderSuspect() {
+  suspect.render($('#suspect'), {
+    transactions: S.data.transactions, canWrite: can('write'),
+    show: (list, label) => { S.only = new Set(list.map(t => t.id)); S.onlyLabel = label; S.lim = 500; render(); $('#txsec').scrollIntoView({ behavior: 'smooth' }); },
+    remove: async list => {
+      const ids = list.map(t => t.id), before = snapshot(ids);
+      try {
+        for (let i = 0; i < ids.length; i += 500) await api(B('/transactions/bulk'), { json: { ids: ids.slice(i, i + 500), remove: true } });
+        S.only = null; await load(); yearend.updateTab();
+        toast(`Removed ${ids.length.toLocaleString()} line${ids.length === 1 ? '' : 's'}.`, [undoRestore(before)], 15000);
+      } catch (e) { toast(e.message); }
+    },
+  });
 }
 
 function renderReview() {
@@ -192,6 +208,7 @@ function renderFilters() {
 
 function filtered() {
   const q = S.q.trim().toLowerCase();
+  if (S.only) return S.data.transactions.filter(t => S.only.has(t.id));
   return S.data.transactions.filter(t => inPeriod(t) && (!S.cat || t.category === S.cat) && (!S.acct || t.account === S.acct) &&
     (!q || t.description.toLowerCase().includes(q) || t.note.toLowerCase().includes(q) || Math.abs(t.amount).toFixed(2).includes(q)));
 }
@@ -200,7 +217,8 @@ function renderTable() {
   const rows = filtered();
   const shown = rows.slice(0, S.lim);
   const sum = rows.reduce((a, t) => a + t.amount, 0);
-  $('#txcount').textContent = `${rows.length.toLocaleString()} shown, totalling ${fmt(sum)}${S.cat ? ` in ${S.cat}` : ''}`;
+  $('#txcount').innerHTML = `${rows.length.toLocaleString()} shown, totalling ${esc(fmt(sum))}${S.cat ? ` in ${esc(S.cat)}` : ''}${S.only ? ` · only ${esc(S.onlyLabel)} <button class="notebtn" id="clearonly">show all</button>` : ''}`;
+  $('#clearonly')?.addEventListener('click', () => { S.only = null; render(); });
   const dfmt = d => { const [y, m, dd] = d.split('-'); return `${MONTHS[+m - 1].slice(0, 3)} ${+dd}${S.period === 'all' || S.period.length === 4 ? ', ' + y : ''}`; };
   $('#tx tbody').innerHTML = shown.map(t => `<tr data-id="${esc(t.id)}">
     <td class="ck">${can('write') ? `<input type="checkbox" class="rowck" ${S.sel.has(t.id) ? 'checked' : ''} aria-label="Select">` : ''}</td>
