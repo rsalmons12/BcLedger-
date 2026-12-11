@@ -457,3 +457,5 @@ details.ifile>summary.h{display:block}details.ifile>summary.h span{margin-left:8
 @media (max-width:640px){.ctform{grid-template-columns:1fr}}
 .textsample pre{max-height:220px;overflow:auto;font-size:12px;background:#f6f4f1;padding:8px;border-radius:6px;white-space:pre-wrap}
 .rvyes{margin-bottom:6px}
+.histlist{max-height:420px;overflow:auto}.histlist li.undone b{text-decoration:line-through;color:var(--muted,#888)}
+#undobtn:disabled{opacity:.45;cursor:default}

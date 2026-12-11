@@ -26,6 +26,8 @@ export async function api(url, opts = {}) {
   const body = await res.json().catch(() => ({}));
   if (res.status === 401 || body.mustChangePassword) { location.href = '/login'; throw new Error('Please sign in.'); }
   if (!res.ok) throw new Error(body.error || `Request failed (${res.status})`);
+  // A change was recorded: the Undo button can take it back.
+  if (body._change) dispatchEvent(new CustomEvent('ledger:change', { detail: body._change }));
   return body;
 }
 

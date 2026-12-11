@@ -974,3 +974,52 @@ test('PDF lines whose amount wraps onto the next line', async () => {
   const { rows } = parsePDFLines(['03/03/25 Zelle payment to JOHN SMITH', 'Conf# x8812 -500.00', '03/05/25 CHECKCARD 0304 HOME DEPOT -45.10']);
   assert.deepEqual(rows.map(r => [r.date, r.amount]), [['2025-03-03', -500], ['2025-03-05', -45.1]]);
 });
+
+test('Undo and History: any change can be put back, and redone', { skip }, async () => {
+  const c = client();
+  await c('/api/auth/login', { json: { email: 'a@example.com', password: 'correct horse battery' } });
+  const nb = await c('/api/books', { json: { name: 'Undo Co', kind: 'business' } });
+  const B = `/api/b/${nb.data.id}`;
+  const imp = await c(`${B}/import`, { json: { files: [{ name: 'bank.csv', account: 'Business Checking', rows: [
+    { date: '2026-04-01', description: 'HOME DEPOT 1234', amount: -120 },
+    { date: '2026-04-02', description: 'HOME DEPOT 5678', amount: -80 },
+    { date: '2026-04-03', description: 'CUSTOMER DEPOSIT', amount: 5000 }] }] } });
+  assert.equal(imp.data._change.label, 'Imported statements');
+  let d = (await c(`${B}/data`)).data;
+  const hd = d.transactions.find(t => t.description === 'HOME DEPOT 1234');
+  const before = Object.fromEntries(d.transactions.map(t => [t.id, t.category]));
+  // A category change that teaches a rule and moves the other Home Depot line too.
+  const ch = await c(`${B}/transactions/${hd.id}`, { method: 'PATCH', json: { category: 'Repairs & maintenance' } });
+  assert.equal(ch.data._change.label, 'Filed as Repairs & maintenance');
+  d = (await c(`${B}/data`)).data;
+  assert.ok(d.transactions.filter(t => /HOME DEPOT/.test(t.description)).every(t => t.category === 'Repairs & maintenance'));
+  assert.ok(d.rules.length >= 1);
+  // Then deleting a transaction.
+  const dep = d.transactions.find(t => t.description === 'CUSTOMER DEPOSIT');
+  await c(`${B}/transactions/bulk`, { json: { ids: [dep.id], remove: true } });
+  let h = (await c(`${B}/history`)).data.changes;
+  assert.deepEqual(h.map(x => x.label), ['Deleted transactions', 'Filed as Repairs & maintenance', 'Imported statements']);
+  // Undo the delete.
+  const u1 = await c(`${B}/history/${h[0].id}/undo`, { method: 'POST' });
+  assert.equal(u1.status, 200, JSON.stringify(u1.data));
+  d = (await c(`${B}/data`)).data;
+  assert.ok(d.transactions.some(t => t.id === dep.id), 'the deposit is back');
+  // Undo the category change: both lines and the rule go back.
+  const u2 = await c(`${B}/history/${h[1].id}/undo`, { method: 'POST' });
+  assert.equal(u2.status, 200);
+  d = (await c(`${B}/data`)).data;
+  assert.deepEqual(Object.fromEntries(d.transactions.map(t => [t.id, t.category])), before);
+  assert.equal(d.rules.length, 0);
+  // Redo it (undo the undo).
+  const u3 = await c(`${B}/history/${u2.data._change.id}/undo`, { method: 'POST' });
+  assert.equal(u3.status, 200);
+  d = (await c(`${B}/data`)).data;
+  assert.equal(d.transactions.find(t => t.id === hd.id).category, 'Repairs & maintenance');
+  h = (await c(`${B}/history`)).data.changes;
+  assert.ok(!h.find(x => x.id === ch.data._change.id).undone_at, 'redone');
+  // Undo the import: everything it added goes.
+  const u4 = await c(`${B}/history/${imp.data._change.id}/undo`, { method: 'POST' });
+  assert.equal(u4.status, 200, JSON.stringify(u4.data));
+  assert.equal((await c(`${B}/data`)).data.transactions.length, 0);
+  assert.equal((await c(`${B}/history/${imp.data._change.id}/undo`, { method: 'POST' })).status, 409, 'only once');
+});

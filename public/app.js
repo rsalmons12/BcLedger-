@@ -9,6 +9,7 @@ import * as review from './review.js';
 import * as months from './months.js';
 import * as yearend from './yearend.js';
 import * as suspect from './suspect.js';
+import * as history from './history.js';
 
 const short = n => n < 0 ? '−' + short(-n) : Math.abs(n) >= 1000 ? '$' + (n / 1000).toFixed(Math.abs(n) >= 10000 ? 0 : 1).replace(/\.0$/, '') + 'k' : '$' + Math.round(n);
 const prevMonth = k => { let [y, m] = k.split('-').map(Number); m--; if (!m) { m = 12; y--; } return `${y}-${String(m).padStart(2, '0')}`; };
@@ -546,6 +547,7 @@ async function keepStatements(originals, summary) {
   }
 }
 
+history.init({ reload: async () => { if (ctx.book) await load(); route(); } });
 $('#file').onchange = e => readFiles(e.target.files);
 let dragDepth = 0;
 window.addEventListener('dragenter', e => { if ([...e.dataTransfer.types].includes('Files') && can('write')) { dragDepth++; $('#overlay').hidden = false; $('#overlay div').textContent = location.hash === '#documents' ? 'Drop to save receipts & checks' : 'Drop statements, receipts or checks'; } });
@@ -617,6 +619,7 @@ async function openBook(id) {
   renderSwitcher();
   if (ctx.book) await load();
   route();
+  if (ctx.book) history.refresh();
 }
 
 export async function refreshMe(selectId) {
