@@ -7,10 +7,11 @@ import * as settings from './settings.js';
 import * as checks from './checks.js';
 import * as review from './review.js';
 import * as months from './months.js';
+import * as yearend from './yearend.js';
 
 const short = n => n < 0 ? '−' + short(-n) : Math.abs(n) >= 1000 ? '$' + (n / 1000).toFixed(Math.abs(n) >= 10000 ? 0 : 1).replace(/\.0$/, '') + 'k' : '$' + Math.round(n);
 const prevMonth = k => { let [y, m] = k.split('-').map(Number); m--; if (!m) { m = 12; y--; } return `${y}-${String(m).padStart(2, '0')}`; };
-const SRC = { rule: 'your rule', claude: 'Claude', manual: '' , auto: '' };
+const SRC = { rule: 'your rule', claude: 'Claude', final: 'Claude', manual: '', auto: '' };
 
 const S = { data: null, period: '', q: '', cat: '', acct: '', sel: new Set(), lim: 200, kinds: {} };
 
@@ -235,7 +236,7 @@ $('#tx').addEventListener('change', async e => {
 });
 
 $('#tx').addEventListener('click', async e => {
-  if (e.target.matches('[data-wo]')) return months.explain(byId(e.target.closest('tr[data-id]').dataset.id), { ai: S.data.ai });
+  if (e.target.matches('[data-wo]')) return months.explain(byId(e.target.closest('tr[data-id]').dataset.id), { ai: S.data.ai, reload: async () => { await load(); yearend.updateTab(); } });
   if (!e.target.classList.contains('notebtn')) return;
   const tr = e.target.closest('tr[data-id]'), t = byId(tr.dataset.id);
   if (e.target.classList.contains('files')) return documents.showForTransaction(t, load);
@@ -477,6 +478,7 @@ $('#importdlg').addEventListener('close', async () => {
     const ms = [...new Set(files.flatMap(f => f.rows.map(x => x.date.slice(0, 7))))].sort();
     if (ms.length && added) S.period = ms.length === 1 ? ms[0] : ms[0].slice(0, 4) === ms[ms.length - 1].slice(0, 4) ? ms[0].slice(0, 4) : 'all';
     await load();
+    yearend.updateTab();
     const todo = review.count(S.data);
     const ids = r.summary.map(s => s.importId).filter(Boolean);
     toast(`Imported ${added.toLocaleString()} transaction${added === 1 ? '' : 's'}${skipped ? `, skipped ${skipped} already here` : ''}${cleared ? `, and marked ${cleared} check${cleared === 1 ? '' : 's'} from the register as cleared` : ''}.${locked ? ` Left out ${locked} dated in a closed year.` : ''}${r.claude?.sorted ? ` Claude sorted ${r.claude.sorted}.` : ''} ${todo ? `${todo} to review, everything else is filed.` : 'Everything is filed.'}`, [
@@ -546,7 +548,7 @@ $('#txform').onsubmit = async e => {
 $('#txamt').oninput = e => { if (Number(e.target.value) < 0) $('#txdir').value = 'out'; };
 
 // ---------- Businesses and sections ----------
-const VIEWS = { checks, invoices, reports, budgets, documents, settings, admin: settings };
+const VIEWS = { checks, invoices, reports, yearend, budgets, documents, settings, admin: settings };
 
 function renderSwitcher() {
   const books = ctx.me.books;
@@ -614,6 +616,7 @@ function route() {
     return;
   }
   $('#noBooks').hidden = true;
+  if (ctx.book) yearend.updateTab();
   if (view === 'overview') { render(); return; }
   const target = $(`#${view}View`);
   VIEWS[view].show(target, { view, sub, refreshMe, reload: load, data: () => S.data }).catch(e => { target.innerHTML = `<p class="err">${esc(e.message)}</p>`; });

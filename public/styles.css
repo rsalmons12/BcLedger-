@@ -398,3 +398,35 @@ details.ifile>summary::before{content:"▸ ";color:var(--mute)}details.ifile[ope
 details.ifile>summary.h{display:block}details.ifile>summary.h span{margin-left:8px}details.ifile:not([open]){padding:10px 14px}
 .wolist td.why{white-space:normal;min-width:20em}
 .closed{margin:0;display:flex;gap:8px;align-items:center;flex-wrap:wrap}.closed .state{margin-right:2px}
+/* year-end */
+.wo-part{color:var(--good);border-style:dashed;border-color:var(--good)}
+.stagepill{display:inline-block;font-size:11px;font-weight:800;letter-spacing:.03em;text-transform:uppercase;padding:2px 7px;border-radius:999px;margin-left:6px;vertical-align:1px;white-space:nowrap;background:var(--panel);border:1px solid var(--line);color:var(--mute)}
+.stagepill.progress{border-color:var(--ink);color:var(--ink)}
+.stagepill.almost{background:var(--redsoft);border-color:var(--red);color:var(--ink)}
+.stagepill.completed,.stagepill.closed{background:var(--good);border-color:var(--good);color:var(--bg)}
+.years{display:flex;gap:12px;flex-wrap:wrap;margin:8px 0 18px}
+.yearcard{all:unset;cursor:pointer;display:grid;gap:6px;min-width:12em;padding:14px 16px;border:1px solid var(--line);border-radius:10px;background:var(--panel)}
+.yearcard:hover,.yearcard:focus-visible{border-color:var(--ink)}
+.yearcard.on{border:2px solid var(--ink);padding:13px 15px}
+.yearcard .yy{font:800 28px/1 var(--disp)}
+.yearcard .stagepill{margin:0;justify-self:start}
+.yearcard .sub{font-size:13px;color:var(--mute)}
+.bar,.bigbar{display:block;height:6px;border-radius:99px;background:var(--line);overflow:hidden}
+.bigbar{height:12px}
+.bar i,.bigbar i{display:block;height:100%;background:var(--ink)}
+.almost .bar i,.yehead.almost .bigbar i{background:var(--red)}
+.completed .bar i,.closed .bar i,.yehead.completed .bigbar i,.yehead.closed .bigbar i{background:var(--good)}
+.yehead h2{font-size:clamp(30px,4vw,44px)}
+.yehead .big{font-size:18px;margin:0}
+.yehead.completed,.yehead.closed{border-color:var(--good);border-width:2px}
+.yehead.almost{border-color:var(--red);border-width:2px}
+.yeactions{display:flex;gap:10px;flex-wrap:wrap}
+.stepper{list-style:none;margin:0;padding:0;display:flex;gap:6px;flex-wrap:wrap;font-size:14px;font-weight:600;color:var(--mute)}
+.stepper li{display:flex;align-items:center;gap:6px}
+.stepper li+li::before{content:"";width:22px;height:2px;background:var(--line);margin-right:2px}
+.stepper span{display:inline-grid;place-items:center;width:24px;height:24px;border-radius:50%;border:2px solid var(--line);font-size:12px}
+.stepper li.done{color:var(--good)}.stepper li.done span{background:var(--good);border-color:var(--good);color:var(--bg)}
+.stepper li.now{color:var(--ink)}.stepper li.now span{border-color:var(--ink);background:var(--ink);color:var(--bg)}
+.decide{white-space:nowrap}.decide select{min-height:32px;font-size:14px}
+.decidebtns{display:flex;gap:6px;flex-wrap:wrap;align-items:center}
+#yetab .stagepill{font-size:10px}

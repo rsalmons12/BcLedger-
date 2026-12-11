@@ -1,7 +1,7 @@
 // A whole year at a glance: one row per month with money in and out, what's left to sort,
 // and which accounts have a statement for that month. Also the same grid for an upload,
 // before it's imported, and the "Could this be a write-off?" dialog.
-import { $, $$, esc, fmt, fmt0, MONTHS, api, B, dialog, toast } from './lib.js';
+import { $, $$, esc, fmt, fmt0, MONTHS, api, B, dialog, closeDialog, toast } from './lib.js';
 
 export const TO_SORT = new Set(['Uncategorized', 'Checks & payments to review', 'Large items to sort']);
 const ym = d => d.slice(0, 7);
@@ -91,24 +91,33 @@ export function uploadGrid(files) {
 }
 
 // "Could this be a write-off?" for one transaction, with Claude for a second opinion.
-const SHOW = new Set(['yes', 'half', 'no', 'maybe', 'personal', 'sort']);
+const SHOW = new Set(['yes', 'half', 'part', 'no', 'maybe', 'personal', 'sort']);
 export const badge = t => t.wo && SHOW.has(t.wo.k) ? `<button class="wo wo-${t.wo.k}" data-wo title="${esc(t.wo.why)}">${esc(t.wo.label)}</button>` : '';
 
-export function explain(t, { ai }) {
-  const el = dialog(`<h2>Could this be a write-off?</h2>
-    <p><span class="wo wo-${t.wo.k}">${esc(t.wo.label)}</span></p>
-    <p>${esc(t.wo.why)}</p>
+export function explain(t, { ai, reload }) {
+  const open = ['maybe', 'personal'].includes(t.wo.k);
+  const decidable = open || t.wo.by || ['yes', 'half', 'no', 'part'].includes(t.wo.k);
+  const el = dialog(`<h2>Is this a write-off?</h2>
+    <p><span class="wo wo-${t.wo.k}" id="wolabel">${esc(t.wo.label)}</span></p>
+    <p id="wowhy">${esc(t.wo.why)}</p>
     <p class="hint">${esc(t.date)} · ${esc(t.description)} · ${fmt(t.amount)} · filed as ${esc(t.category)}</p>
-    ${ai ? '<div class="askc"><button class="btn" id="askc">Ask Claude about this one</button><div id="askout" aria-live="polite"></div></div>' : ''}
-    <p class="hint">Ledger's first answer from the category and description. It's a guide for you and a flag for your accountant, not tax advice.</p>
-    <div class="actions"><button class="btn primary" data-close>Close</button></div>`);
+    ${decidable && t.amount < 0 ? `<div class="askc">
+      ${ai && !t.wo.by ? `<button class="btn${open ? ' primary' : ''}" id="askc">Let Claude decide</button>` : ''}
+      <div class="decidebtns"><span class="hint">${open ? 'Or decide yourself:' : 'Change it:'}</span>
+        <button class="btn sm" data-k="yes">Write-off</button><button class="btn sm" data-k="half">50%</button><button class="btn sm" data-k="no">Not a write-off</button>
+        ${t.wo.by ? '<button class="btn sm ghost" data-k="clear">Undo decision</button>' : ''}</div></div>` : ''}
+    <div class="actions"><button class="btn ghost" data-close>Close</button></div>`);
+  const done = async () => { await reload?.(); };
   $('#askc', el)?.addEventListener('click', async e => {
-    e.target.disabled = true; e.target.textContent = 'Asking Claude…';
+    e.target.disabled = true; e.target.textContent = 'Claude is deciding…';
     try {
       const r = await api(B('/ai/writeoff'), { json: { id: t.id } });
-      const v = { yes: 'Yes', partly: 'Partly', no: 'No', depends: 'It depends' }[r.verdict] || '';
-      $('#askout', el).innerHTML = `<p><b>Claude: ${esc(v)}.</b> ${esc(r.answer)}</p>${r.ask ? `<p class="hint">Worth checking: ${esc(r.ask)}</p>` : ''}`;
-      e.target.remove();
-    } catch (err) { toast(err.message); e.target.disabled = false; e.target.textContent = 'Ask Claude about this one'; }
+      $('#wolabel', el).className = `wo wo-${r.wo.k}`; $('#wolabel', el).textContent = r.wo.label; $('#wowhy', el).textContent = r.wo.why;
+      e.target.remove(); await done();
+    } catch (err) { toast(err.message); e.target.disabled = false; e.target.textContent = 'Let Claude decide'; }
+  });
+  $$('[data-k]', el).forEach(b => b.onclick = async () => {
+    try { await api(B(`/transactions/${encodeURIComponent(t.id)}/writeoff`), { json: { k: b.dataset.k } }); closeDialog(); toast(b.dataset.k === 'clear' ? 'Decision undone.' : 'Saved.'); await done(); }
+    catch (err) { toast(err.message); }
   });
 }

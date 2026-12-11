@@ -7,10 +7,13 @@ import { zipStream, safeName } from '../lib/zip.js';
 import { need } from '../lib/access.js';
 import { checkNumber, sendCSV } from './ledger.js';
 import { invoiceStatus } from './invoices.js';
-import { writeOff, WRITEOFF_LABELS } from '../lib/writeoff.js';
+import { writeOff, WRITEOFF_LABELS, OPEN } from '../lib/writeoff.js';
+import { aiEnabled, decideWriteOffs, categorizeWithClaude } from '../lib/ai.js';
+import { LARGE_CAT } from '../lib/categorize.js';
 
 const B = '/api/b/:bookId';
 const r2 = n => Math.round(n * 100) / 100;
+const SORT_BUCKETS = ['Uncategorized', 'Checks & payments to review', 'Large items to sort'];
 const usd = n => `$${r2(n).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
 
 // Categories whose payees can need a 1099, and which form. Rent goes on a 1099-MISC.
@@ -39,7 +42,7 @@ const METHOD = { check: 'Check', zelle: 'Zelle', app: 'App', card: 'Card', bank:
 
 const yearOf = q => (/^\d{4}$/.test(String(q)) ? String(q) : String(new Date().getFullYear()));
 
-export function accountantRoutes(pool, reports) {
+export function accountantRoutes(pool, reports, ledger) {
   const r = Router();
   const all = async (sql, params) => (await pool.query(sql, params)).rows;
 
@@ -105,21 +108,27 @@ export function accountantRoutes(pool, reports) {
   // What could be written off this year, and what needs a second look.
   async function writeOffs(book, year) {
     const [rows, cats] = await Promise.all([
-      all(`SELECT id, date::text, description, payee, amount::float, category, guess, account, note FROM transactions
+      all(`SELECT id, date::text, description, payee, amount::float, category, guess, account, note, wo_decision FROM transactions
         WHERE book_id = $1 AND date BETWEEN $2 AND $3 AND NOT voided AND amount < 0 ORDER BY date`, [book.id, `${year}-01-01`, `${year}-12-31`]),
       all('SELECT name, kind, tax_line FROM categories WHERE book_id = $1', [book.id]),
     ]);
     const catOf = Object.fromEntries(cats.map(c => [c.name, c]));
     const totals = {}, check = [];
+    let deductible = 0, decided = 0;
     for (const t of rows) {
       const w = writeOff(t, catOf[t.category], book.kind);
       if (!w) continue;
-      totals[w.k] ??= { k: w.k, label: w.label, count: 0, total: 0 };
-      totals[w.k].count++; totals[w.k].total = r2(totals[w.k].total - t.amount);
-      if (['maybe', 'personal', 'no', 'sort'].includes(w.k)) check.push({ ...t, wo: w });
+      const k = w.k === 'part' ? 'part' : w.k;
+      totals[k] ??= { k, label: k === 'part' ? WRITEOFF_LABELS.part : w.label, count: 0, total: 0 };
+      totals[k].count++; totals[k].total = r2(totals[k].total - t.amount);
+      if (w.share) deductible += -t.amount * w.share;
+      if (w.by) decided++;
+      // Open questions, things that aren't write-offs, and every decision, so they can be checked.
+      if (OPEN.has(w.k) || ['no', 'sort'].includes(w.k) || w.by) check.push({ ...t, wo_decision: undefined, wo: w });
     }
-    const half = totals.half?.total || 0;
-    return { year, totals: Object.values(totals), deductible: r2((totals.yes?.total || 0) + half / 2), check: check.sort((a, b) => a.amount - b.amount) };
+    const order = { maybe: 0, personal: 0, sort: 1, part: 2, no: 2, yes: 3, half: 3 };
+    return { year, totals: Object.values(totals), deductible: r2(deductible), decided, open: rows.length ? check.filter(t => OPEN.has(t.wo.k)).length : 0,
+      check: check.sort((a, b) => (order[a.wo.k] ?? 4) - (order[b.wo.k] ?? 4) || a.amount - b.amount) };
   }
 
   r.get(`${B}/reports/writeoffs`, async (req, res) => {
@@ -146,15 +155,17 @@ export function accountantRoutes(pool, reports) {
   });
 
   // What still needs doing before the books go to the accountant.
-  async function readiness(bookId, year) {
+  async function readiness(bookId, year, kind = 'business') {
     const from = `${year}-01-01`, to = `${year}-12-31`;
+    const [counts] = await all(`SELECT COUNT(*)::int n FROM transactions WHERE book_id = $1 AND date BETWEEN $2 AND $3 AND NOT voided`, [bookId, from, to]);
+    const wo = kind === 'personal' ? { open: 0, check: [] } : await writeOffs({ id: bookId, kind }, year);
     const [[unc], [outst], bank, [noRcpt], accts, invs, v] = await Promise.all([
       all(`SELECT COUNT(*)::int n, COALESCE(SUM(ABS(amount)), 0)::float total FROM transactions
         WHERE book_id = $1 AND date BETWEEN $2 AND $3 AND NOT voided
           AND category IN ('Uncategorized', 'Checks & payments to review', 'Large items to sort')`, [bookId, from, to]),
       all(`SELECT COUNT(*)::int n, COALESCE(SUM(-amount), 0)::float total FROM transactions
         WHERE book_id = $1 AND check_no IS NOT NULL AND cleared_on IS NULL AND NOT voided AND date <= $2`, [bookId, to]),
-      all(`SELECT description FROM transactions WHERE book_id = $1 AND date BETWEEN $2 AND $3 AND check_no IS NULL AND COALESCE(payee, '') = '' AND amount < 0 AND NOT voided`, [bookId, from, to]),
+      all(`SELECT description, category FROM transactions WHERE book_id = $1 AND date BETWEEN $2 AND $3 AND check_no IS NULL AND COALESCE(payee, '') = '' AND amount < 0 AND NOT voided`, [bookId, from, to]),
       all(`SELECT COUNT(*)::int n FROM transactions t WHERE book_id = $1 AND date BETWEEN $2 AND $3 AND amount <= -75 AND NOT voided
         AND category NOT IN ('Transfers', 'Wages', 'Taxes & licenses', 'Bank fees')
         AND NOT EXISTS (SELECT 1 FROM attachments a WHERE a.book_id = t.book_id AND a.transaction_id = t.id)`, [bookId, from, to]),
@@ -188,13 +199,96 @@ export function accountantRoutes(pool, reports) {
         detail: outst.n ? `${usd(outst.total)}. Your accountant will want this for the bank reconciliation.` : '', link: '#checks' },
       { key: '1099', ok: !v.missingW9, title: v.needCount ? `${v.needCount} payee${v.needCount === 1 ? ' needs' : 's need'} a 1099${v.missingW9 ? `, ${v.missingW9} without a W-9 yet` : ''}` : 'No one needs a 1099 so far',
         detail: v.needCount ? `1099s are due to the payee and the IRS by January 31. Threshold for ${year}: $${v.threshold.toLocaleString()}.` : '', link: '#reports/1099' },
+      ...(kind === 'personal' ? [] : [{ key: 'writeoffs', ok: !wo.open, title: wo.open ? `${wo.open} write-off question${wo.open === 1 ? '' : 's'} to decide` : 'Every write-off question is decided',
+        detail: wo.open ? 'Expenses that may or may not be deductible: income tax, loan payments, equipment, personal-looking spending. Claude can decide them for you.' : '', link: '#yearend' }]),
       { key: 'receipts', ok: !noRcpt.n, info: true, title: noRcpt.n ? `${noRcpt.n} expense${noRcpt.n === 1 ? '' : 's'} of $75 or more without a receipt` : 'Receipts are attached to every expense of $75 or more',
         detail: noRcpt.n ? 'Not required for every expense, but receipts back up meals, travel, gifts and anything an auditor might ask about.' : '', link: '#documents' },
       { key: 'invoices', ok: true, info: true, title: open.length ? `${open.length} invoice${open.length === 1 ? '' : 's'} not fully paid` : 'No unpaid invoices',
         detail: open.length ? `${usd(open.reduce((s, i) => s + i.total - i.paid, 0))} owed to you.` : '', link: '#invoices' },
     ];
-    return { year, items, accounts, ready: items.filter(i => !i.info).every(i => i.ok) };
+    // How far along the year is: every transaction sorted and every write-off question decided.
+    // A bare check usually also sits in a sorting bucket: count it once.
+    const unkeyedSorted = bank.filter(t => checkNumber(t.description) && !SORT_BUCKETS.includes(t.category)).length;
+    const left = unc.n + wo.open + unkeyedSorted;
+    const claudeCan = left - unkeyed; // Claude can't know who a bare check was written to
+    const total = counts.n;
+    const percent = total ? Math.max(0, Math.min(100, Math.floor(((total - Math.min(total, left)) / total) * 100))) : 0;
+    const ready = items.filter(i => !i.info).every(i => i.ok);
+    const over = `${year}-12-31` < new Date().toISOString().slice(0, 10);
+    const todo = items.filter(i => !i.info && !i.ok).length;
+    const stage = !total ? 'empty' : ready && over ? 'completed' : ready || left <= Math.max(10, total * 0.05) || (percent >= 95 && todo <= 2) ? 'almost' : 'progress';
+    return { year, items, accounts, ready, over, total, left, percent, stage, sorted: total - unc.n, open: wo.open, decided: wo.decided || 0, unnamedChecks: unkeyed, claudeCan: Math.max(0, claudeCan) };
   }
+
+  // Every year in the books, with how far along it is.
+  r.get(`${B}/yearend`, async (req, res) => {
+    const years = (await all(`SELECT DISTINCT EXTRACT(YEAR FROM date)::int y FROM transactions WHERE book_id = $1 AND NOT voided ORDER BY 1 DESC`, [req.book.id])).map(x => String(x.y));
+    const [b] = await all('SELECT closed_through::text AS closed FROM books WHERE id = $1', [req.book.id]);
+    const out = [];
+    for (const y of years.slice(0, 8)) {
+      const r0 = await readiness(req.book.id, y, req.book.kind);
+      const closed = !!b.closed && b.closed >= `${y}-12-31`;
+      out.push({ year: y, stage: closed ? 'closed' : r0.stage, percent: r0.percent, left: r0.left, total: r0.total, over: r0.over, closed });
+    }
+    res.json({ years: out, ai: aiEnabled() });
+  });
+
+  // "Finish it for me": Claude sorts what's left in the year and decides every open write-off question.
+  // Bank checks with no payee can't be sorted by anyone but the owner; they're left in the list.
+  r.post(`${B}/yearend/finish`, async (req, res) => {
+    if (!aiEnabled()) return res.status(400).json({ error: 'Claude is not set up on this server. Add ANTHROPIC_API_KEY on Render to turn it on.' });
+    const year = yearOf(req.body?.year), from = `${year}-01-01`, to = `${year}-12-31`;
+    const book = req.book, bookId = book.id;
+    const [b] = await all('SELECT closed_through::text AS closed FROM books WHERE id = $1', [bookId]);
+    if (b.closed && b.closed >= to) return res.status(409).json({ error: `${year} is closed. Reopen it first.` });
+    // 1. Whatever rules and keywords couldn't place.
+    const sorted = await ledger.sortWithClaude(book).catch(e => { console.error(e); return { sorted: 0 }; });
+    // 2. Large items and named payments still waiting in a bucket: Claude picks the final category.
+    const names = (await all('SELECT name FROM categories WHERE book_id = $1 ORDER BY sort', [bookId])).map(c => c.name)
+      .filter(c => !['Checks & payments to review', LARGE_CAT, 'Uncategorized'].includes(c));
+    const waiting = await all(`SELECT id, description, payee, amount::float, guess, check_no FROM transactions WHERE book_id = $1 AND date BETWEEN $2 AND $3 AND NOT voided
+      AND category IN ('Uncategorized', 'Checks & payments to review', '${LARGE_CAT}')`, [bookId, from, to]);
+    const canSort = waiting.filter(t => t.payee || !checkNumber(t.description));
+    let placed = 0;
+    if (canSort.length) {
+      const cats = await categorizeWithClaude(canSort.map(t => ({ amount: t.amount, description: `${t.payee ? `${t.payee} / ` : ''}${t.description}${t.guess && t.guess !== 'Uncategorized' ? ` (Ledger's guess: ${t.guess})` : ''}` })), names, 'business');
+      const ids = [], cs = [];
+      canSort.forEach((t, i) => { if (cats[i]) { ids.push(t.id); cs.push(cats[i]); } });
+      if (ids.length) {
+        await pool.query(`UPDATE transactions t SET category = v.c, source = 'final' FROM unnest($2::text[], $3::text[]) AS v(id, c) WHERE t.book_id = $1 AND t.id = v.id`, [bookId, ids, cs]);
+        placed = ids.length;
+      }
+    }
+    // 3. Every open write-off question.
+    const wo = await writeOffs(book, year);
+    const open = wo.check.filter(t => OPEN.has(t.wo.k));
+    let decided = 0;
+    if (open.length) {
+      const answers = await decideWriteOffs(open.map(t => ({ date: t.date, amount: t.amount, category: t.category, payee: t.payee, description: t.description, note: t.note, why: t.wo.why })),
+        { name: book.legal_name || book.name, industry: book.industry });
+      const ids = [], ds = [];
+      open.forEach((t, i) => { if (answers[i]) { ids.push(t.id); ds.push(JSON.stringify(answers[i])); } });
+      if (ids.length) {
+        await pool.query(`UPDATE transactions t SET wo_decision = v.d::jsonb FROM unnest($2::text[], $3::text[]) AS v(id, d) WHERE t.book_id = $1 AND t.id = v.id`, [bookId, ids, ds]);
+        decided = ids.length;
+      }
+    }
+    const after = await readiness(bookId, year, book.kind);
+    const unnamed = waiting.length - canSort.length;
+    res.json({ sorted: (sorted.sorted || 0) + placed, decided, unnamedChecks: unnamed, stage: after.stage, percent: after.percent, left: after.left });
+  });
+
+  // The owner's own answer to "is this a write-off?" (or clear it to go back to Ledger's first answer).
+  r.post(`${B}/transactions/:id/writeoff`, async (req, res) => {
+    const k = String(req.body?.k || '');
+    const d = k === 'clear' ? null : ['yes', 'half', 'no', 'part'].includes(k)
+      ? { k, share: k === 'part' ? Math.min(1, Math.max(0, Number(req.body?.share) || 0)) : undefined, by: 'you', why: String(req.body?.why || '').slice(0, 300) }
+      : undefined;
+    if (d === undefined) return res.status(400).json({ error: 'Pick yes, 50%, part or no.' });
+    const { rowCount } = await pool.query('UPDATE transactions SET wo_decision = $3 WHERE book_id = $1 AND id = $2', [req.book.id, String(req.params.id), d && JSON.stringify(d)]);
+    if (!rowCount) return res.status(404).json({ error: 'Transaction not found.' });
+    res.json({ ok: true });
+  });
 
   r.get(`${B}/reports/year-end`, async (req, res) => {
     const year = yearOf(req.query.year);
@@ -204,7 +298,7 @@ export function accountantRoutes(pool, reports) {
     }
     if (req.query.format === 'zip') return packageZip(req, res, year);
     const [b] = await all('SELECT closed_through::text AS closed, closed_at, u.email AS closed_by FROM books b LEFT JOIN users u ON u.id = b.closed_by WHERE b.id = $1', [req.book.id]);
-    res.json({ ...(await readiness(req.book.id, year)), closed: b.closed && b.closed >= `${year}-12-31` ? b : null, closedThrough: b.closed });
+    res.json({ ...(await readiness(req.book.id, year, req.book.kind)), closed: b.closed && b.closed >= `${year}-12-31` ? b : null, closedThrough: b.closed });
   });
 
   // Close the year: from now on nothing dated on or before Dec 31 of it can change
@@ -305,8 +399,9 @@ export function accountantRoutes(pool, reports) {
       ])].map(r => r.map(csvCell).join(',')).join('\r\n');
     const todo = p.ready.items.filter(i => !i.ok && !i.info);
     const notes = p.ready.items.filter(i => i.info && !i.ok);
-    const ask = p.toCheck.filter(t => t.wo === 'Ask your CPA');
-    const personal = p.toCheck.filter(t => t.wo === 'Could be personal');
+    const undecided = p.toCheck.filter(t => OPEN.has(t.woK));
+    const byClaude = p.toCheck.filter(t => t.woBy === 'claude'), byYou = p.toCheck.filter(t => t.woBy === 'you');
+    const ded = list => usd(list.reduce((s, t) => s - t.amount * (t.share || 0), 0));
     const line = '-'.repeat(64);
     const readme = [
       `${b.legal_name || b.name}`, `Books for ${year}, prepared with Ledger on ${new Date().toISOString().slice(0, 10)}`,
@@ -325,10 +420,11 @@ export function accountantRoutes(pool, reports) {
       '', 'ACCOUNTS', line, ...p.ready.accounts.map(a => `${a.account}: ${a.count} transactions${a.missing.length ? `; NO TRANSACTIONS in ${a.missing.map(m => MON[m - 1]).join(', ')}` : ', every month'}`),
       '', 'STILL OPEN', line, ...(todo.length ? todo.map(i => `- ${i.title}${i.detail ? `. ${i.detail}` : ''}`) : ['- Nothing: every checklist item is done.']),
       ...notes.map(i => `- Note: ${i.title}${i.detail ? `. ${i.detail}` : ''}`),
-      '', 'FOR THE ACCOUNTANT TO DECIDE', line,
-      `- ${ask.length} item(s) marked "Ask your CPA" (${usd(ask.reduce((s, t) => s - t.amount, 0))}): equipment that may need depreciating, loan payments, income tax payments.`,
-      `- ${personal.length} item(s) that could be personal (${usd(personal.reduce((s, t) => s - t.amount, 0))}).`,
-      '  Both are listed on the "Write-offs to check" sheet with Ledger\'s reason for each.',
+      '', 'WRITE-OFF DECISIONS', line,
+      `- ${byClaude.length} decided by Claude (${usd(byClaude.reduce((s, t) => s - t.amount, 0))} spent, ${ded(byClaude)} counted as deductible).`,
+      `- ${byYou.length} decided by the owner (${usd(byYou.reduce((s, t) => s - t.amount, 0))} spent, ${ded(byYou)} counted as deductible).`,
+      undecided.length ? `- ${undecided.length} still undecided (${usd(undecided.reduce((s, t) => s - t.amount, 0))}).` : '- None left undecided.',
+      '  Each one is on the "Write-offs to check" sheet with the reason.',
       '- Card and payment-app processors report their own payments (1099-K); see the 1099s sheet for how each payee was paid.',
       '', 'Ledger keeps the books; it does not prepare or file tax returns or 1099s.',
     ].join('\r\n');
@@ -342,8 +438,8 @@ export function accountantRoutes(pool, reports) {
   async function buildPackage(req, year) {
     const bookId = req.book.id, from = `${year}-01-01`, to = `${year}-12-31`;
     const [ready, pnl, tax, v, txs, checks, invoices, files, cats] = await Promise.all([
-      readiness(bookId, year), reports.pnl(bookId, from, to, 'month'), reports.taxSummary(bookId, year), vendors1099(bookId, year),
-      all(`SELECT t.date::text, t.description, t.payee, t.amount::float, t.category, t.guess, t.account, t.check_no, t.note,
+      readiness(bookId, year, req.book.kind), reports.pnl(bookId, from, to, 'month'), reports.taxSummary(bookId, year), vendors1099(bookId, year),
+      all(`SELECT t.date::text, t.description, t.payee, t.amount::float, t.category, t.guess, t.account, t.check_no, t.note, t.wo_decision,
           (SELECT string_agg(a.filename, ', ') FROM attachments a WHERE a.book_id = t.book_id AND a.transaction_id = t.id) AS receipt
         FROM transactions t WHERE t.book_id = $1 AND t.date BETWEEN $2 AND $3 AND NOT t.voided ORDER BY t.date, t.created_at`, [bookId, from, to]),
       all(`SELECT check_no, date::text, payee, -amount::float AS amount, category, note, account, cleared_on::text AS cleared,
@@ -362,8 +458,11 @@ export function accountantRoutes(pool, reports) {
     ]);
     const taxLine = Object.fromEntries(cats.map(c => [c.name, c.tax_line]));
     const catOf = Object.fromEntries(cats.map(c => [c.name, c]));
-    for (const t of txs) { const w = writeOff(t, catOf[t.category], req.book.kind); t.month = t.date.slice(0, 7); t.wo = w?.label || ''; t.why = w?.why || ''; }
-    const toCheck = txs.filter(t => ['Ask your CPA', 'Could be personal', 'Not a write-off', 'Sort first'].includes(t.wo) && t.amount < 0);
+    for (const t of txs) {
+      const w = writeOff(t, catOf[t.category], req.book.kind);
+      t.month = t.date.slice(0, 7); t.wo = w?.label || ''; t.why = w?.why || ''; t.woK = w?.k; t.woBy = w?.by; t.share = w?.share;
+    }
+    const toCheck = txs.filter(t => t.amount < 0 && (OPEN.has(t.woK) || ['no', 'sort', 'part'].includes(t.woK) || t.woBy));
     const b = req.book;
     const months = pnl.periods;
     const pl = (label, values, bold) => ({ label, _bold: bold, ...Object.fromEntries([...months, 'total'].map(k => [k, values[k] ?? 0])) });
@@ -379,7 +478,7 @@ export function accountantRoutes(pool, reports) {
           { a: 'Checklist', _bold: true }, ...ready.items.map(i => ({ a: `${i.ok ? 'Done' : i.info ? 'Note' : 'To do'}: ${i.title}`, b: i.detail })), {},
           { a: 'Sheets in this file', _bold: true },
           ...[['Profit & loss', 'Income and expenses by month'], ['Schedule C', 'Totals by tax form line'], ['Transactions', `Every transaction in ${year}, with category and receipt`],
-            ['Uncategorized', 'Transactions still to sort'], ['Write-offs to check', 'Items that may not be deductible, or need your CPA (equipment, loans, income tax, personal-looking)'], ['Checks', 'Check register, including checks not yet cashed'], ['Invoices', 'Invoices and what was paid by Dec 31'],
+            ['Uncategorized', 'Transactions still to sort'], ['Write-offs to check', 'Write-off decisions (by Claude or the owner), items not deductible, and any still undecided'], ['Checks', 'Check register, including checks not yet cashed'], ['Invoices', 'Invoices and what was paid by Dec 31'],
             ['1099s', 'Payees who may need a 1099-NEC or 1099-MISC'], ['Receipts', 'Receipt and document files']].map(([a, d]) => ({ a, b: d })),
         ] },
       { name: 'Profit & loss', columns: [{ header: `${b.name}: ${year}`, key: 'label', width: 30 }, ...months.map(k => ({ header: MON[+k.slice(5) - 1], key: k, money: true, width: 12 })), { header: 'Total', key: 'total', money: true }],

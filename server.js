@@ -51,7 +51,7 @@ export function createApp(pool) {
   app.use(ledger);
   const reports = reportsRoutes(pool, pass);
   app.use(reports);
-  app.use(accountantRoutes(pool, reports));
+  app.use(accountantRoutes(pool, reports, ledger));
   app.use(invoicesRoutes(pool, pass, ledger));
   app.use(attachmentsRoutes(pool));
   app.use(checksRoutes(pool, ledger));

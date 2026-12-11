@@ -72,18 +72,29 @@ The files in `samples/` are fake statements to try it with.
 - **Budgets**: a monthly amount per category; the overview flags anything over.
 - **Receipts & checks**: drop photos or PDFs. With Claude connected, Ledger reads the vendor, date and total (or check number, payee and amount) and finds the matching bank transaction. Cash receipts can become expenses in one click. Any other file (Excel, CSV, Word, contracts) can be stored too, and spreadsheets can be looked at without downloading them.
 
-## For your accountant
+## Year-end
 
-When the year is over, **Reports → For your accountant → Download CPA package** gives you one ZIP file to send your CPA so they can file:
+The **Year-end** tab shows every year moving through **In progress → Almost finished → Completed → Closed**, with a progress bar. The tab label itself shows where the latest year stands (for example "2025 almost finished 96%").
 
-- **Read me first.txt**: income, deductions and net profit, what's in the package, each account and any missing months, what's still open, and what the CPA needs to decide (items marked "Ask your CPA" or "Could be personal").
+- **In progress**: transactions still to sort, or write-off questions still open.
+- **Almost finished**: only a few items left (or everything so far is done and the year isn't over yet).
+- **Completed**: the year is over, every transaction is sorted, every write-off question is decided, every check has a payee, every account has every month, and every 1099 payee has a W-9. **Download the package** is ready.
+- **Closed**: locked, see below.
+
+**Have Claude finish the year** (when `ANTHROPIC_API_KEY` is set) sorts everything left in the year, including large items and Zelle/app payments still in their buckets, and decides every open write-off question the way a careful preparer would: income tax and fines aren't deductible, equipment is expensed (Section 179), personal-looking spending isn't unless it plainly served the business, mixed use gets a share. Each decision is saved with its reason and shows as "Claude decided: …". You can change any decision yourself (Write-off, 50%, Not a write-off, or undo), on the Year-end tab or by clicking a label on the Overview. Bank checks that show only a number still need you to key in who they were written to, since nobody else can know.
+
+**Download the package** gives you one ZIP file:
+
+- **Read me first.txt**: income, deductions and net profit, what's in the package, each account and any missing months, what's still open, and the write-off decisions (how many by Claude, how many by you, how much counted as deductible).
 - **The books workbook** (described below).
 - **Receipts/**, one folder per month, each file named by date, payee and amount.
-- **Statements/**, the bank and card statement files you uploaded, by account. Ledger keeps a copy of each statement you import from now on.
-- **W-9s/**, for payees on the 1099 list. Use **attach W-9** on the 1099 list to add them. W-9s aren't sent to Claude.
+- **Statements/**, the bank and card statement files you uploaded, by account. Ledger keeps a copy of each statement you import.
+- **W-9s/**, for payees on the 1099 list. Use **attach W-9** on the 1099 list (Reports tab) to add them. W-9s aren't sent to Claude.
 - **1099s.csv**: every payee over the threshold with form, box and amount, ready for 1099 software.
 
-**Closing a year**: once your CPA has the package, **Close 2025** (owner or manager) locks it. Nothing dated in that year or before can be added, taken out or recategorized, so the books keep matching what was filed; notes and check clearing still work, and statements uploaded later skip lines from the closed year. **Reopen** undoes it.
+**Closing a year** (owner or manager) locks it. Nothing dated in that year or before can be added, taken out, recategorized or have its write-off decision changed, so the books keep matching what was filed; notes and check clearing still work, and statements uploaded later skip lines from the closed year. **Reopen** undoes it.
+
+Ledger doesn't file the return or the 1099s itself: the package is what you or whoever files uses to do that.
 
 **Excel only** downloads just the workbook. The workbook has a summary, profit & loss by month, Schedule C totals, every transaction (with its tax line and receipt), uncategorized items, the check register, invoices and what was owed at December 31, the 1099 list and the receipt files. You can also add your CPA under Business & people with **Viewer** access.
 
@@ -91,7 +102,7 @@ The checklist flags what's left to do: transactions without a category, months w
 
 **1099s**: Ledger lists everyone you paid by check, Zelle, Cash App, Venmo or PayPal, plus anyone in Contract labor, Legal & professional, Repairs & maintenance (1099-NEC) or Rent or lease (1099-MISC) however they were paid. Payroll, taxes, utilities, insurance, travel, meals, software and card payments are left out. Card payments don't count toward the total because the card company reports them (1099-K); app payments do count, but are tagged so your CPA can check whether the app already reported them. The threshold is $600 for payments made through 2025 and $2,000 from 2026 on. Mark payees as "Not needed (corporation)" or "Count all their payments", and tick when the W-9 is in. Ledger doesn't file 1099s or tax returns; your accountant or tax software does that.
 
-**Write-offs**: in a business's books every expense gets a first answer next to its category: **Write-off**, **50% write-off** (meals), **Could be personal** (groceries, personal care and the like), **Ask your CPA** (income tax payments, loan payments, equipment over $2,500 that may need depreciating), **Not a write-off** (fines, owner draws, donations) or **Sort first**. Click the label to see why, or, with Claude on, ask Claude about that one. The Reports tab totals them for the year with the list worth a second look, and the transaction downloads and year-end package have Write-off? and Why columns. It's a guide for you and your CPA, not tax advice.
+**Write-offs**: in a business's books every expense gets an answer next to its category: **Write-off**, **50% write-off** (meals), **Not a write-off** (fines, owner draws, donations), **Sort first**, or, when it isn't clear, **Needs a decision** (income tax payments, loan payments, equipment over $2,500) or **Could be personal** (groceries, personal care and the like). Claude decides those (see Year-end), or you do; a decision shows as Write-off, 50%, a percentage, or Not a write-off, with who decided and why. The Reports tab totals them for the year, and the transaction downloads and package have Write-off? and Why columns.
 
 ## A whole year at once
 

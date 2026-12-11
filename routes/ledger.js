@@ -7,11 +7,11 @@ import { tx } from '../lib/db.js';
 import { need } from '../lib/access.js';
 import { categorizeFor, merchantKey, normalize, resolveCategory, LARGE, LARGE_CAT, accountFromFile } from '../lib/categorize.js';
 import { parseCSVText, parseRows, parseOFX, parsePDFLines, xlsxToRows, pdfToLines, guessFlip } from '../lib/parse.js';
-import { aiEnabled, extractFromPDF, categorizeWithClaude, explainWriteOff } from '../lib/ai.js';
+import { aiEnabled, extractFromPDF, categorizeWithClaude, decideWriteOffs } from '../lib/ai.js';
 import { sendXLSX } from '../lib/table.js';
 import { writeOff } from '../lib/writeoff.js';
 
-const SOURCES = ['auto', 'rule', 'claude', 'manual'];
+const SOURCES = ['auto', 'rule', 'claude', 'manual', 'final'];
 
 // "CHECK 1042", "CHK #1042", "Check No. 1042" → "1042"
 export function checkNumber(description) {
@@ -71,7 +71,7 @@ export function ledgerRoutes(pool, loadBook) {
   async function refile(bookId, db = pool) {
     const [rules, names] = await Promise.all([orderedRules(bookId), categoryNames(bookId)]);
     // A closed year stays as it was handed to the accountant.
-    const { rows } = await db.query(`SELECT id, account, description, amount, category, source, guess FROM transactions t WHERE book_id = $1 AND source != 'manual' AND check_no IS NULL
+    const { rows } = await db.query(`SELECT id, account, description, amount, category, source, guess FROM transactions t WHERE book_id = $1 AND source NOT IN ('manual', 'final') AND check_no IS NULL
       AND date > COALESCE((SELECT closed_through FROM books WHERE id = $1), '0001-01-01')`, [bookId]);
     const ids = [], cats = [], srcs = [], guesses = [];
     let moved = 0;
@@ -89,6 +89,7 @@ export function ledgerRoutes(pool, loadBook) {
     return moved;
   }
   r.refile = refile;
+  r.sortWithClaude = book => sortWithClaude(book);
   r.fileIt = fileIt;
   r.orderedRules = orderedRules;
   r.categoryNames = categoryNames;
@@ -102,13 +103,13 @@ export function ledgerRoutes(pool, loadBook) {
              COUNT(t.id)::int AS remaining, MIN(t.date) AS first, MAX(t.date) AS last
            FROM imports i LEFT JOIN transactions t ON t.import_id = i.id AND t.book_id = i.book_id
            WHERE i.book_id = $1 GROUP BY i.id ORDER BY i.id DESC`, [id]),
-      all(`SELECT id, account, date, description, amount, category, source, guess, note, import_id, check_no, payee, cleared_on
+      all(`SELECT id, account, date, description, amount, category, source, guess, note, import_id, check_no, payee, cleared_on, wo_decision
            FROM transactions WHERE book_id = $1 AND NOT voided ORDER BY date DESC, created_at DESC, id`, [id]),
       all('SELECT transaction_id, COUNT(*)::int n FROM attachments WHERE book_id = $1 AND transaction_id IS NOT NULL GROUP BY transaction_id', [id]),
     ]);
     const files = Object.fromEntries(attachments.map(a => [a.transaction_id, a.n]));
     const catOf = Object.fromEntries(cats.map(c => [c.name, c]));
-    for (const t of transactions) { t.files = files[t.id] || 0; t.wo = writeOff(t, catOf[t.category], req.book.kind); }
+    for (const t of transactions) { t.files = files[t.id] || 0; t.wo = writeOff(t, catOf[t.category], req.book.kind); delete t.wo_decision; }
     res.json({ ai: aiEnabled(), categories: cats, rules, imports, transactions });
   });
 
@@ -373,7 +374,7 @@ export function ledgerRoutes(pool, loadBook) {
 
   async function sortWithClaude(book) {
     const bookId = book.id;
-    const todo = await all(`SELECT id, description, amount FROM transactions WHERE book_id = $1 AND source != 'manual' AND NOT voided
+    const todo = await all(`SELECT id, description, amount FROM transactions WHERE book_id = $1 AND source NOT IN ('manual', 'final') AND NOT voided
       AND (category = 'Uncategorized' OR (category = '${LARGE_CAT}' AND COALESCE(guess, 'Uncategorized') = 'Uncategorized'))`, [bookId]);
     const byKey = new Map();
     for (const t of todo) {
@@ -396,7 +397,7 @@ export function ledgerRoutes(pool, loadBook) {
   // All transactions, then one sheet per month (newest 36), each with its write-off hint.
   r.get(`${B}/export.xlsx`, async (req, res) => {
     const [rows, cats] = await Promise.all([
-      all(`SELECT date::text, description, amount, category, guess, account, note, check_no, payee FROM transactions
+      all(`SELECT date::text, description, amount, category, guess, account, note, check_no, payee, wo_decision FROM transactions
         WHERE book_id = $1 AND NOT voided ORDER BY date, created_at`, [req.book.id]),
       categories(req.book.id),
     ]);
@@ -425,12 +426,20 @@ export function ledgerRoutes(pool, loadBook) {
   });
 
   // "Is this a write-off?" in Claude's words, for one transaction.
+  // Claude decides this one and the answer is saved.
   r.post(`${B}/ai/writeoff`, async (req, res) => {
     if (!aiEnabled()) return res.status(400).json({ error: 'Claude is not set up on this server.' });
-    const [t] = await all('SELECT date::text, description, payee, amount, category, note, account FROM transactions WHERE book_id = $1 AND id = $2', [req.book.id, String(req.body?.id || '')]);
+    const id = String(req.body?.id || '');
+    const [t] = await all('SELECT id, date::text, description, payee, amount, category, guess, note, account FROM transactions WHERE book_id = $1 AND id = $2', [req.book.id, id]);
     if (!t) return res.status(404).json({ error: 'Transaction not found.' });
-    try { res.json(await explainWriteOff(t)); }
-    catch (e) { console.error(e); res.status(502).json({ error: 'Claude request failed. Try again in a minute.' }); }
+    const cats = await categories(req.book.id);
+    const first = writeOff(t, cats.find(c => c.name === t.category), req.book.kind);
+    let d;
+    try { [d] = await decideWriteOffs([{ ...t, why: first?.why || '' }], { name: req.book.legal_name || req.book.name }); }
+    catch (e) { console.error(e); return res.status(502).json({ error: 'Claude request failed. Try again in a minute.' }); }
+    if (!d) return res.status(502).json({ error: "Claude didn't answer. Try again in a minute." });
+    await pool.query('UPDATE transactions SET wo_decision = $3 WHERE book_id = $1 AND id = $2', [req.book.id, id, JSON.stringify(d)]);
+    res.json({ wo: writeOff({ ...t, wo_decision: d }, cats.find(c => c.name === t.category), req.book.kind) });
   });
 
   r.get(`${B}/export.csv`, async (req, res) => {

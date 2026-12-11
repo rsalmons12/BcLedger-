@@ -196,7 +196,7 @@ export function invoicesRoutes(pool, loadBook, ledger) {
     if (txId) {
       const { rows: [t] } = await pool.query('SELECT id, source FROM transactions WHERE book_id = $1 AND id = $2', [bookId, txId]);
       if (!t) txId = null;
-      else if (t.source !== 'manual') {
+      else if (!['manual', 'final'].includes(t.source)) {
         // A matched deposit is invoice income.
         const names = await ledger.categoryNames(bookId);
         const income = names.includes('Sales') ? 'Sales' : names.includes('Income') ? 'Income' : null;

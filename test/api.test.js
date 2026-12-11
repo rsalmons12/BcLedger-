@@ -753,3 +753,56 @@ test('the CPA package, W-9s, statements, and closing the year', { skip }, async 
   await a(`${B}/close`, { json: { year: 2025 } });
   assert.equal((await a(B, { method: 'DELETE', json: { confirm: 'Close Co' } })).status, 200);
 });
+
+test('year-end stages, write-off decisions, and finishing with Claude', { skip }, async () => {
+  const a = S.a;
+  await a('/api/books', { json: { name: 'Stage Co' } });
+  const id = (await a('/api/me')).data.books.find(b => b.name === 'Stage Co').id, B = `/api/b/${id}`;
+  const rows = ['Date,Description,Amount'];
+  for (let m = 1; m <= 12; m++) { const d = `2025-${String(m).padStart(2, '0')}`; rows.push(`${d}-02,STRIPE TRANSFER,5000`, `${d}-09,STAPLES 0042,-90`, `${d}-15,ADP PAYROLL,-2000`); }
+  rows.push('2025-04-15,IRS USATAXPYMT,-3000', '2025-06-11,WHOLE FOODS MARKET,-140', '2025-07-01,ZORBLAX QUUX,-55');
+  const form = new FormData(); form.append('files', new Blob([rows.join('\n')]), 'checking.csv');
+  await a(`${B}/import`, { json: { files: (await a(`${B}/preview`, { form })).data.files } });
+
+  let y = (await a(`${B}/yearend`)).data.years.find(x => x.year === '2025');
+  assert.equal(y.left, 3, 'one to sort and two write-off questions');
+  assert.equal(y.stage, 'almost', 'a few items left of 39');
+  let r = (await a(`${B}/reports/year-end?year=2025`)).data;
+  assert.equal(r.items.find(i => i.key === 'writeoffs').ok, false);
+  assert.equal(r.claudeCan, 3);
+
+  // Without Claude on this server, finishing says so.
+  assert.equal((await a(`${B}/yearend/finish`, { json: { year: 2025 } })).status, 400);
+
+  // The owner decides the questions and sorts the last one.
+  let tx = (await a(`${B}/data`)).data.transactions;
+  const get = d => tx.find(t => t.description === d);
+  assert.equal((await a(`${B}/transactions/${get('IRS USATAXPYMT').id}/writeoff`, { json: { k: 'maybe' } })).status, 400);
+  await a(`${B}/transactions/${get('IRS USATAXPYMT').id}/writeoff`, { json: { k: 'no' } });
+  await a(`${B}/transactions/${get('WHOLE FOODS MARKET').id}/writeoff`, { json: { k: 'part', share: 0.25, why: 'Snacks for the office' } });
+  await a(`${B}/transactions/${get('ZORBLAX QUUX').id}`, { method: 'PATCH', json: { category: 'Supplies', learn: false } });
+  tx = (await a(`${B}/data`)).data.transactions;
+  assert.deepEqual([get('IRS USATAXPYMT').wo.k, get('IRS USATAXPYMT').wo.by], ['no', 'you']);
+  assert.equal(get('WHOLE FOODS MARKET').wo.label, '25% write-off');
+  assert.match(get('WHOLE FOODS MARKET').wo.why, /You decided: Snacks for the office/);
+  const wo = (await a(`${B}/reports/writeoffs?year=2025`)).data;
+  assert.equal(wo.open, 0);
+  assert.equal(wo.decided, 2);
+  assert.equal(wo.deductible, 12 * 90 + 12 * 2000 + 55 + 35, 'decisions count by their share');
+
+  y = (await a(`${B}/yearend`)).data.years.find(x => x.year === '2025');
+  assert.equal(y.left, 0);
+  assert.equal(y.stage, 'completed');
+  assert.equal(y.percent, 100);
+
+  // Undo a decision: back to an open question. Closed: a decision can't change.
+  await a(`${B}/transactions/${get('IRS USATAXPYMT').id}/writeoff`, { json: { k: 'clear' } });
+  assert.equal((await a(`${B}/yearend`)).data.years[0].stage, 'almost');
+  await a(`${B}/transactions/${get('IRS USATAXPYMT').id}/writeoff`, { json: { k: 'no' } });
+  await a(`${B}/close`, { json: { year: 2025 } });
+  assert.equal((await a(`${B}/yearend`)).data.years[0].stage, 'closed');
+  assert.equal((await a(`${B}/transactions/${get('IRS USATAXPYMT').id}/writeoff`, { json: { k: 'yes' } })).status, 409);
+  const note = await zipText((await a(`${B}/reports/year-end?year=2025&format=zip`)).buf, 'Read me first.txt');
+  assert.match(note, /2 decided by the owner/);
+  assert.match(note, /None left undecided/);
+});
