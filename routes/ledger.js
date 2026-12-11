@@ -153,9 +153,10 @@ export function ledgerRoutes(pool, loadBook) {
       const guess = accountFromFile(path.basename(name, ext));
       const account = known.find(k => k.toLowerCase() === guess.toLowerCase()) || guess;
       try {
-        let parsed, method, table = null;
+        let parsed, method, table = null, pdfText = null;
         if (ext === '.pdf' || f.mimetype === 'application/pdf') {
           ({ parsed, method } = await readPDF(f.buffer, name));
+          if (!parsed.rows.length) pdfText = await pdfToLines(f.buffer).catch(() => []);
         } else if (ext === '.xls') {
           throw new Error('Old .xls files can’t be read. Open it in Excel and save as .xlsx or .csv.');
         } else if (ext === '.xlsx' || f.buffer.subarray(0, 2).toString() === 'PK') {
@@ -178,7 +179,11 @@ export function ledgerRoutes(pool, loadBook) {
         const rows = parsed.rows.filter(x => x.date && Number.isFinite(x.amount) && x.amount !== 0);
         const net = rows.reduce((a, x) => a + x.amount, 0);
         results.push({ name, account, method, rows, stated: parsed.stated || null, check: balanceCheck(parsed.stated, net), flip: guessFlip(rows, parsed.hasDebitCredit), columns, sample, map, start, rowCount: table ? table.length : null,
-          error: rows.length ? null : table ? 'Ledger couldn’t tell which columns are the date and amount. Pick them below.' : 'No transactions found in this file.' });
+          error: rows.length ? null : table ? 'Ledger couldn’t tell which columns are the date and amount. Pick them below.'
+            : pdfText && pdfText.join('').replace(/\s/g, '').length < 200
+              ? `This PDF is a picture (a scan), with no text in it. ${aiEnabled() ? 'Claude couldn’t read it either: try a clearer copy, or download the statement from your bank’s website again.' : 'Ledger needs Claude to read scanned statements: connect Claude on Render (ANTHROPIC_API_KEY), or download a CSV or a new PDF from your bank’s website.'}`
+              : pdfText ? `Ledger couldn’t find the transactions in this statement’s layout.${aiEnabled() ? '' : ' Connecting Claude on Render (ANTHROPIC_API_KEY) fixes this for any layout; or download a CSV from your bank’s website.'}` : 'No transactions found in this file.',
+          textSample: rows.length || !pdfText ? null : pdfText.filter(l => /\d/.test(l)).slice(0, 40).map(l => l.slice(0, 140)) });
       } catch (e) {
         console.error(e);
         results.push({ name, account, rows: [], flip: false, error: e.message?.includes('.xls') ? e.message : 'Could not read this file.' });

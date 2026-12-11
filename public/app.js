@@ -479,7 +479,7 @@ function showImport(redraw) {
       const withCat = rows.filter(r => r.category);
       const matched = withCat.filter(r => r.matched);
       const unknown = [...new Set(withCat.filter(r => !r.matched).map(r => r.category))];
-      const body = f.error ? `<div class="err">${esc(f.error)}</div>` : `
+      const body = f.error ? `<div class="err">${esc(f.error)}</div>${f.textSample?.length ? `<details class="textsample"><summary>What Ledger read from this file</summary><p class="hint">If you copy this to whoever looks after Ledger, they can teach it this layout.</p><pre>${esc(f.textSample.join('\n'))}</pre></details>` : ''}` : `
         <div class="acct"><label for="acct${i}">Account</label><input id="acct${i}" class="acctin" value="${esc(f.account)}"></div>
         <label><input type="checkbox" class="flip" ${f.flip ? 'checked' : ''}> Flip signs (expenses are shown as positive numbers, as on most reports and card statements)</label>
         ${withCat.length ? `<div class="hint">${matched.length} of ${withCat.length} rows use the file's own category.${unknown.length ? ` Not one of your categories, so Ledger sorts these itself: ${unknown.slice(0, 6).map(esc).join(', ')}${unknown.length > 6 ? '…' : ''}.` : ''}</div>` : ''}

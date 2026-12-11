@@ -968,3 +968,9 @@ test('Loans to others are not expenses, and the CPA note lists them', { skip }, 
   const readme = await zipText(zip.buf, 'Read me first.txt');
   assert.match(readme, /Loans to others: \$100,000\.00 out, \$20,000\.00 in during 2026/);
 });
+
+test('PDF lines whose amount wraps onto the next line', async () => {
+  const { parsePDFLines } = await import('../lib/parse.js');
+  const { rows } = parsePDFLines(['03/03/25 Zelle payment to JOHN SMITH', 'Conf# x8812 -500.00', '03/05/25 CHECKCARD 0304 HOME DEPOT -45.10']);
+  assert.deepEqual(rows.map(r => [r.date, r.amount]), [['2025-03-03', -500], ['2025-03-05', -45.1]]);
+});
