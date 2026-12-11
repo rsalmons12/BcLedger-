@@ -561,3 +561,41 @@ test('checks, Zelle and Cash App payments are expenses and land on the 1099 list
   r = (await a(`${B}/reports/1099?year=2026`)).data;
   assert.deepEqual(r.vendors.find(v => v.key === 'john smith').categories, ['Contract labor']);
 });
+
+test('money out over $5,000 waits in Large items to sort, with a guess', { skip }, async () => {
+  const a = S.a;
+  await a('/api/books', { json: { name: 'Big Co' } });
+  const B = `/api/b/${(await a('/api/me')).data.books.find(b => b.name === 'Big Co').id}`;
+  const upload = async csv => {
+    const form = new FormData(); form.append('files', new Blob([csv]), 'operating checking.csv');
+    const files = (await a(`${B}/preview`, { form })).data.files;
+    return a(`${B}/import`, { json: { files } });
+  };
+  await upload(['Date,Description,Amount', '2026-06-01,HOME DEPOT 4411,-7200', '2026-06-02,HOME DEPOT 4411,-300', '2026-06-03,ACME MACHINERY,-18000',
+    '2026-06-04,AMEX EPAYMENT ACH PMT,-9000', '2026-06-05,ONLINE TRANSFER TO SAV 1234,-10000', '2026-06-06,CHECK 3100,-6500', '2026-06-07,Client deposit,25000',
+    '2026-06-08,HOME DEPOT 5000,-5000'].join('\n'));
+  let tx = (await a(`${B}/data`)).data.transactions;
+  const get = d => tx.find(t => t.description === d);
+  const big = tx.find(t => t.amount === -7200);
+  assert.deepEqual([big.category, big.guess], ['Large items to sort', 'Supplies']);
+  assert.equal(tx.find(t => t.amount === -300).category, 'Supplies', 'small ones file as usual');
+  assert.equal(get('HOME DEPOT 5000').category, 'Supplies', 'exactly $5,000 is not over');
+  assert.deepEqual([get('ACME MACHINERY').category, get('ACME MACHINERY').guess], ['Large items to sort', 'Uncategorized']);
+  assert.equal(get('AMEX EPAYMENT ACH PMT').category, 'Credit card payments', 'card payments keep their bucket');
+  assert.equal(get('ONLINE TRANSFER TO SAV 1234').category, 'Transfers');
+  assert.equal(get('CHECK 3100').category, 'Checks & payments to review', 'big checks stay with checks, to name the payee');
+  assert.equal(get('Client deposit').category, 'Sales', 'only money going out');
+
+  // Counted as an expense while it waits, and on the CPA checklist
+  const pnl = (await a(`${B}/reports/pnl?from=2026-01-01&to=2026-12-31&by=total`)).data;
+  assert.equal(pnl.expenses.find(c => c.name === 'Large items to sort').total, 25200);
+  const ready = (await a(`${B}/reports/year-end?year=2026`)).data;
+  assert.match(ready.items.find(i => i.key === 'uncategorized').title, /3 transactions still need sorting/);
+
+  // Sorting the machinery as Repairs teaches Ledger; the next big one from them files itself
+  const m = get('ACME MACHINERY');
+  await a(`${B}/transactions/${m.id}`, { method: 'PATCH', json: { category: 'Repairs & maintenance' } });
+  await upload('Date,Description,Amount\n2026-07-03,ACME MACHINERY,-12000\n');
+  tx = (await a(`${B}/data`)).data.transactions;
+  assert.equal(tx.find(t => t.date === '2026-07-03').category, 'Repairs & maintenance');
+});

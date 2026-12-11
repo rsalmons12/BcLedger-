@@ -56,7 +56,7 @@ export function accountantRoutes(pool, reports) {
       const key = merchantKey(t.payee || t.description);
       const tracked = set[key]?.status === 'track';
       const personal = ['check', 'zelle', 'app'].includes(how) && !NEVER.has(t.category);
-      if (!tracked && !FORM[t.category] && t.category !== REVIEW && !personal) continue;
+      if (!tracked && !FORM[t.category] && t.category !== REVIEW && t.category !== 'Large items to sort' && !personal) continue;
       if (how === 'check' && !t.payee) { unnamed.count++; unnamed.total = r2(unnamed.total + t.paid); continue; }
       let g = groups.get(key);
       if (!g) groups.set(key, g = { key, name: '', fromPayee: false, nec: 0, misc: 0, app: 0, card: 0, count: 0, categories: new Set(), methods: new Set() });
@@ -114,7 +114,8 @@ export function accountantRoutes(pool, reports) {
     const from = `${year}-01-01`, to = `${year}-12-31`;
     const [[unc], [outst], bank, [noRcpt], accts, invs, v] = await Promise.all([
       all(`SELECT COUNT(*)::int n, COALESCE(SUM(ABS(amount)), 0)::float total FROM transactions
-        WHERE book_id = $1 AND date BETWEEN $2 AND $3 AND category = 'Uncategorized' AND NOT voided`, [bookId, from, to]),
+        WHERE book_id = $1 AND date BETWEEN $2 AND $3 AND NOT voided
+          AND category IN ('Uncategorized', 'Checks & payments to review', 'Large items to sort')`, [bookId, from, to]),
       all(`SELECT COUNT(*)::int n, COALESCE(SUM(-amount), 0)::float total FROM transactions
         WHERE book_id = $1 AND check_no IS NOT NULL AND cleared_on IS NULL AND NOT voided AND date <= $2`, [bookId, to]),
       all(`SELECT description FROM transactions WHERE book_id = $1 AND date BETWEEN $2 AND $3 AND check_no IS NULL AND COALESCE(payee, '') = '' AND amount < 0 AND NOT voided`, [bookId, from, to]),
@@ -140,8 +141,8 @@ export function accountantRoutes(pool, reports) {
     });
     const open = invs.filter(i => i.total - i.paid > 0.004);
     const items = [
-      { key: 'uncategorized', ok: !unc.n, title: unc.n ? `${unc.n} transaction${unc.n === 1 ? ' still needs' : 's still need'} a category` : 'Every transaction has a category',
-        detail: unc.n ? `${usd(unc.total)} in total. Uncategorized money isn't counted as a deduction.` : '', link: '#overview' },
+      { key: 'uncategorized', ok: !unc.n, title: unc.n ? `${unc.n} transaction${unc.n === 1 ? ' still needs' : 's still need'} sorting` : 'Every transaction has a category',
+        detail: unc.n ? `${usd(unc.total)} in total: uncategorized items, unnamed checks and payments, and large items. They count as expenses but aren't on a tax line yet.` : '', link: '#overview' },
       { key: 'statements', ok: accounts.every(a => !a.missing.length) && accounts.length > 0,
         title: !accounts.length ? 'No statements for this year yet' : accounts.some(a => a.missing.length) ? 'Some months are missing a statement' : 'Every account has every month',
         detail: accounts.filter(a => a.missing.length).map(a => `${a.account}: no transactions in ${a.missing.map(m => MON[m - 1]).join(', ')}`).join('. '), link: '#overview' },

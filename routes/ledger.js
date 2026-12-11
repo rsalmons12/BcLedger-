@@ -5,7 +5,7 @@ import crypto from 'node:crypto';
 import path from 'node:path';
 import { tx } from '../lib/db.js';
 import { need } from '../lib/access.js';
-import { categorizeFor, merchantKey, normalize, resolveCategory } from '../lib/categorize.js';
+import { categorizeFor, merchantKey, normalize, resolveCategory, LARGE, LARGE_CAT } from '../lib/categorize.js';
 import { parseCSVText, parseRows, parseOFX, parsePDFLines, xlsxToRows, pdfToLines, guessFlip } from '../lib/parse.js';
 import { aiEnabled, extractFromPDF, categorizeWithClaude } from '../lib/ai.js';
 import { sendXLSX } from '../lib/table.js';
@@ -30,11 +30,17 @@ export function ledgerRoutes(pool, loadBook) {
   const rulesFor = bookId => all('SELECT id, pattern, category, origin, created_at FROM rules WHERE book_id = $1 ORDER BY created_at DESC, id DESC', [bookId]);
   const orderedRules = async bookId => (await rulesFor(bookId)).sort((a, b) => (a.origin === b.origin ? b.pattern.length - a.pattern.length : a.origin === 'you' ? -1 : 1));
 
+  // Your rules first; then anything over $5,000 going out waits for a look (with Ledger's
+  // guess kept); then Claude's rules and the built-in keywords.
+  // Card payments, transfers, checks and Zelle keep their own buckets.
+  const OWN_BUCKET = ['Transfers', 'Credit card payments', 'Checks & payments to review', 'Owner draw'];
   function fileIt(desc, amount, rules, names, account) {
     const n = normalize(desc);
-    const rule = rules.find(x => n.includes(x.pattern));
-    if (rule && names.includes(rule.category)) return { category: rule.category, source: rule.origin === 'claude' ? 'claude' : 'rule' };
-    return { category: categorizeFor(desc, amount, names, account), source: 'auto' };
+    const rule = rules.find(x => n.includes(x.pattern) && names.includes(x.category));
+    if (rule?.origin === 'you') return { category: rule.category, source: 'rule', guess: null };
+    const f = rule ? { category: rule.category, source: 'claude' } : { category: categorizeFor(desc, amount, names, account), source: 'auto' };
+    if (Number(amount) < -LARGE && names.includes(LARGE_CAT) && !OWN_BUCKET.includes(f.category)) return { category: LARGE_CAT, source: 'auto', guess: f.category };
+    return { ...f, guess: null };
   }
 
   // When someone files a transaction by hand, remember that merchant and file the others like it.
@@ -42,7 +48,7 @@ export function ledgerRoutes(pool, loadBook) {
   // Remember a payee typed by hand (a check's "pay to"), so their next Zelle or bank payment files itself.
   async function learnPayee(bookId, payee, category) {
     const key = merchantKey(payee);
-    if (['Uncategorized', 'Checks & payments to review'].includes(category) || key.length < 3 || /\d/.test(key)) return;
+    if (['Uncategorized', 'Checks & payments to review', LARGE_CAT].includes(category) || key.length < 3 || /\d/.test(key)) return;
     await pool.query(`INSERT INTO rules (book_id, pattern, category, origin) VALUES ($1, $2, $3, 'you')
       ON CONFLICT (book_id, pattern) DO UPDATE SET category = excluded.category, origin = 'you'`, [bookId, key, category]);
     await refile(bookId);
@@ -50,7 +56,7 @@ export function ledgerRoutes(pool, loadBook) {
   r.learnPayee = learnPayee;
 
   async function learn(bookId, ids, category) {
-    if (['Uncategorized', 'Checks & payments to review'].includes(category)) return { learned: [], changed: 0 };
+    if (['Uncategorized', 'Checks & payments to review', LARGE_CAT].includes(category)) return { learned: [], changed: 0 };
     const rows = await all('SELECT description FROM transactions WHERE book_id = $1 AND id = ANY($2::text[])', [bookId, ids]);
     const keys = [...new Set(rows.filter(t => !checkNumber(t.description)).map(t => merchantKey(t.description)))]
       .filter(k => k.length >= 3 && !/\d/.test(k)).slice(0, 200);
@@ -63,17 +69,21 @@ export function ledgerRoutes(pool, loadBook) {
   // Re-file everything nobody set by hand. Returns how many changed.
   async function refile(bookId, db = pool) {
     const [rules, names] = await Promise.all([orderedRules(bookId), categoryNames(bookId)]);
-    const { rows } = await db.query("SELECT id, account, description, amount, category, source FROM transactions WHERE book_id = $1 AND source != 'manual' AND check_no IS NULL", [bookId]);
-    const ids = [], cats = [], srcs = [];
+    const { rows } = await db.query("SELECT id, account, description, amount, category, source, guess FROM transactions WHERE book_id = $1 AND source != 'manual' AND check_no IS NULL", [bookId]);
+    const ids = [], cats = [], srcs = [], guesses = [];
+    let moved = 0;
     for (const t of rows) {
       const f = fileIt(t.description, t.amount, rules, names, t.account);
-      if (f.category !== t.category || f.source !== t.source) { ids.push(t.id); cats.push(f.category); srcs.push(f.source); }
+      if (f.category !== t.category || f.source !== t.source || f.guess !== t.guess) {
+        ids.push(t.id); cats.push(f.category); srcs.push(f.source); guesses.push(f.guess);
+        if (f.category !== t.category) moved++;
+      }
     }
     if (ids.length) {
-      await db.query(`UPDATE transactions t SET category = v.c, source = v.s
-        FROM unnest($2::text[], $3::text[], $4::text[]) AS v(id, c, s) WHERE t.book_id = $1 AND t.id = v.id`, [bookId, ids, cats, srcs]);
+      await db.query(`UPDATE transactions t SET category = v.c, source = v.s, guess = v.g
+        FROM unnest($2::text[], $3::text[], $4::text[], $5::text[]) AS v(id, c, s, g) WHERE t.book_id = $1 AND t.id = v.id`, [bookId, ids, cats, srcs, guesses]);
     }
-    return ids.length;
+    return moved;
   }
   r.refile = refile;
   r.fileIt = fileIt;
@@ -89,7 +99,7 @@ export function ledgerRoutes(pool, loadBook) {
              COUNT(t.id)::int AS remaining, MIN(t.date) AS first, MAX(t.date) AS last
            FROM imports i LEFT JOIN transactions t ON t.import_id = i.id AND t.book_id = i.book_id
            WHERE i.book_id = $1 GROUP BY i.id ORDER BY i.id DESC`, [id]),
-      all(`SELECT id, account, date, description, amount, category, source, note, import_id, check_no, payee, cleared_on
+      all(`SELECT id, account, date, description, amount, category, source, guess, note, import_id, check_no, payee, cleared_on
            FROM transactions WHERE book_id = $1 AND NOT voided ORDER BY date DESC, created_at DESC, id`, [id]),
       all('SELECT transaction_id, COUNT(*)::int n FROM attachments WHERE book_id = $1 AND transaction_id IS NOT NULL GROUP BY transaction_id', [id]),
     ]);
@@ -149,7 +159,7 @@ export function ledgerRoutes(pool, loadBook) {
   });
 
   async function insertRows(c, bookId, importId, account, rows, rules, names) {
-    const seen = new Map(), cols = { id: [], date: [], description: [], amount: [], category: [], source: [] };
+    const seen = new Map(), cols = { id: [], date: [], description: [], amount: [], category: [], source: [], guess: [] };
     // Checks keyed in the register that the bank hasn't shown yet.
     const { rows: open } = await c.query(
       'SELECT id, check_no, amount FROM transactions WHERE book_id = $1 AND check_no IS NOT NULL AND cleared_on IS NULL AND NOT voided', [bookId]);
@@ -176,15 +186,15 @@ export function ledgerRoutes(pool, loadBook) {
       const f = given ? { category: given, source: 'manual' } : fileIt(description, amount, rules, names, account);
       cols.id.push(crypto.createHash('sha1').update(`${base}#${n}`).digest('hex').slice(0, 20));
       cols.date.push(date); cols.description.push(description); cols.amount.push(amount);
-      cols.category.push(f.category); cols.source.push(f.source);
+      cols.category.push(f.category); cols.source.push(f.source); cols.guess.push(f.guess || null);
     }
     if (!cols.id.length) return { added: 0, total: 0, ids: [], cleared };
     const ins = await c.query(
-      `INSERT INTO transactions (book_id, id, import_id, account, date, description, amount, category, source)
-       SELECT $1, v.id, $2, $3, v.d, v.descr, v.amt, v.cat, v.src
-       FROM unnest($4::text[], $5::date[], $6::text[], $7::numeric[], $8::text[], $9::text[]) AS v(id, d, descr, amt, cat, src)
+      `INSERT INTO transactions (book_id, id, import_id, account, date, description, amount, category, source, guess)
+       SELECT $1, v.id, $2, $3, v.d, v.descr, v.amt, v.cat, v.src, v.g
+       FROM unnest($4::text[], $5::date[], $6::text[], $7::numeric[], $8::text[], $9::text[], $10::text[]) AS v(id, d, descr, amt, cat, src, g)
        ON CONFLICT (book_id, id) DO NOTHING RETURNING id`,
-      [bookId, importId, account, cols.id, cols.date, cols.description, cols.amount, cols.category, cols.source]);
+      [bookId, importId, account, cols.id, cols.date, cols.description, cols.amount, cols.category, cols.source, cols.guess]);
     return { added: ins.rowCount, total: cols.id.length, ids: ins.rows.map(x => x.id), cleared };
   }
 
@@ -354,7 +364,8 @@ export function ledgerRoutes(pool, loadBook) {
 
   async function sortWithClaude(book) {
     const bookId = book.id;
-    const todo = await all("SELECT id, description, amount FROM transactions WHERE book_id = $1 AND category = 'Uncategorized' AND source != 'manual' AND NOT voided", [bookId]);
+    const todo = await all(`SELECT id, description, amount FROM transactions WHERE book_id = $1 AND source != 'manual' AND NOT voided
+      AND (category = 'Uncategorized' OR (category = '${LARGE_CAT}' AND COALESCE(guess, 'Uncategorized') = 'Uncategorized'))`, [bookId]);
     const byKey = new Map();
     for (const t of todo) {
       const k = merchantKey(t.description);
@@ -362,7 +373,7 @@ export function ledgerRoutes(pool, loadBook) {
     }
     const uniq = [...byKey.values()].slice(0, 600);
     if (!uniq.length) return { sorted: 0, rules: 0 };
-    const names = (await categoryNames(bookId)).filter(c => c !== 'Checks & payments to review');
+    const names = (await categoryNames(bookId)).filter(c => c !== 'Checks & payments to review' && c !== LARGE_CAT);
     const cats = await categorizeWithClaude(uniq, names, book.kind);
     const keep = uniq.map((u, i) => [u.key, cats[i]]).filter(([k, c]) => c && k.length >= 3);
     const ins = keep.length ? await pool.query(

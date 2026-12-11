@@ -362,3 +362,5 @@ table.rawtable{font-size:13px;border-collapse:collapse}
 .rvcheck{display:grid;grid-template-columns:1.2fr 1fr auto;gap:6px}
 .btn.sm{padding:6px 12px;font-size:14px;min-height:34px}
 @media (max-width:700px){.rvtable td:last-child{width:auto}.rvtable tr{display:grid;grid-template-columns:auto 1fr auto}.rvtable td:last-child{grid-column:1/-1;border-top:0}.rvcheck{grid-template-columns:1fr 1fr auto}}
+
+.rvlarge{display:grid;grid-template-columns:auto 1fr;gap:6px}.rvlarge:has(>select:only-child){grid-template-columns:1fr}

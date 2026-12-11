@@ -105,9 +105,10 @@ You shouldn't have to sort every line. On each upload Ledger files what it can a
 
 1. **Your choices win.** Change a transaction's category and Ledger remembers that merchant or person: everything else from them moves too, now and on every future upload. "Just this one" in the message takes that back.
 2. **Checks, Zelle and payment apps** (business books): a check the bank paid, or money sent by Zelle, Cash App, Venmo or PayPal, goes to **Checks & payments to review**. It counts as an expense and is on the 1099/W-9 list. Type who a check was made out to and it goes into the check register; a check for the same amount as an earlier one (rent, say) suggests that payee. Money coming in by Zelle or an app is filed as Sales.
-3. **Credit card payments** get their own bucket. They aren't expenses (the purchases on the card statement are), so nothing is counted twice. A payment that shows on both the bank and the card statement is matched and needs no review; one with no card statement is flagged so you know to upload it.
-4. **Built-in keywords** cover common merchants and payees (Staples, Home Depot, Shell, ADP, PG&E and a few hundred more).
-5. **Claude** (when `ANTHROPIC_API_KEY` is set): sorts whatever is still left during the upload and saves each answer as a rule. Its picks show in To review with a "Looks right" button.
+3. **Large items** (money going out over $5,000) go to **Large items to sort**, counted as expenses until sorted, with Ledger's guess one click away ("Yes, Supplies"). Card payments, transfers, checks and Zelle keep their own buckets, and a payee you've already taught Ledger files itself even when it's large. Tell your CPA about equipment, vehicles and property: those are usually depreciated.
+4. **Credit card payments** get their own bucket. They aren't expenses (the purchases on the card statement are), so nothing is counted twice. A payment that shows on both the bank and the card statement is matched and needs no review; one with no card statement is flagged so you know to upload it.
+5. **Built-in keywords** cover common merchants and payees (Staples, Home Depot, Shell, ADP, PG&E and a few hundred more).
+6. **Claude** (when `ANTHROPIC_API_KEY` is set): sorts whatever is still left during the upload and saves each answer as a rule. Its picks show in To review with a "Looks right" button.
 
 Categories you set by hand are never changed. **Transfers** and **Credit card payments** don't count as spending or income.
 

@@ -3,7 +3,7 @@
 // payments to confirm (and match to the card statement), Claude's picks, and leftovers.
 import { $, $$, esc, fmt, niceDate, api, toast, B, can } from './lib.js';
 
-const REVIEW = 'Checks & payments to review', CCP = 'Credit card payments';
+const REVIEW = 'Checks & payments to review', CCP = 'Credit card payments', LARGE = 'Large items to sort';
 const isCard = a => /\b(card|visa|amex|american express|mastercard|master card|discover|credit)\b/i.test(String(a || ''));
 const checkNo = d => (String(d).match(/\b(?:check|chk|ck|cheque)\s*(?:no\.?|number|num|#)?\s*#?\s*0*(\d{1,10})\b/i) || [])[1] || null;
 const days = (a, b) => Math.abs(new Date(a) - new Date(b)) / 864e5;
@@ -25,6 +25,7 @@ export function groups(data) {
   const cards = tx.filter(t => t.category === CCP);
   const match = matchCardPayments(cards);
   return {
+    large: tx.filter(t => t.category === LARGE),
     pay: tx.filter(t => t.category === REVIEW),
     // A payment that shows on both the bank and the card statement is clearly right; only the rest need a look.
     card: cards.filter(t => t.source !== 'manual' && !match.has(t.id)),
@@ -34,13 +35,13 @@ export function groups(data) {
   };
 }
 
-export const count = data => { const g = groups(data); return g.pay.length + g.card.length + g.claude.length + g.unc.length; };
+export const count = data => { const g = groups(data); return g.large.length + g.pay.length + g.card.length + g.claude.length + g.unc.length; };
 
 // el: the panel. opts: { data, catOptions, fileTx(id, cat), reload, showCategory(cat) }
 export function render(el, opts) {
   const { data } = opts;
   const g = groups(data);
-  const total = g.pay.length + g.card.length + g.claude.length + g.unc.length;
+  const total = g.large.length + g.pay.length + g.card.length + g.claude.length + g.unc.length;
   el.hidden = !total;
   if (!total) return;
   const edit = can('write');
@@ -77,6 +78,14 @@ export function render(el, opts) {
     <td>${esc(t.description)}<span class="meta">${esc(t.account)}</span></td><td class="num amt${t.amount > 0 ? ' pos' : ''}">${fmt(t.amount)}</td>
     <td>${edit ? sel(t, t.category === 'Uncategorized' ? 'Pick a category' : undefined) : esc(t.category)}</td></tr>`).join('');
 
+  const known = t => t.guess && !['Uncategorized', REVIEW, LARGE].includes(t.guess) ? t.guess : null;
+  const largeRows = g.large.slice(0, SHOW).map(t => `<tr data-id="${esc(t.id)}"><td class="dt">${niceDate(t.date)}</td>
+    <td>${esc(t.description)}<span class="meta">${esc(t.account)}${known(t) ? ` · Ledger's guess: <b>${esc(known(t))}</b>` : ''}</span></td>
+    <td class="num amt">${fmt(t.amount)}</td>
+    <td>${edit ? `<div class="rvlarge">${known(t) ? `<button class="btn sm" data-yes="${esc(known(t))}">Yes, ${esc(known(t))}</button>` : ''}
+      <select class="rvcat" aria-label="Category">${opts.catOptions('', known(t) ? 'Or pick another' : 'Pick a category')}</select></div>` : ''}</td></tr>`).join('');
+  const guessed = g.large.filter(known);
+
   const section = (key, title, sub, rows, list, extra = '') => list.length ? `
     <div class="rvgroup" data-g="${key}">
       <div class="rvhead"><h3>${title} <span class="n">${list.length}</span></h3>${extra}</div>
@@ -87,6 +96,8 @@ export function render(el, opts) {
   el.innerHTML = `
     <div class="ph"><h2>To review</h2><span class="hint">${total} item${total === 1 ? '' : 's'} Ledger wasn't sure about. Everything else is already filed.</span></div>
     <datalist id="rvpayees">${payees.map(p => `<option value="${esc(p)}">`).join('')}</datalist>
+    ${section('large', 'Large items to sort', 'Money out over $5,000. Counted as expenses until you sort them. Equipment, vehicles and property usually get depreciated: tell your CPA about those.', largeRows, g.large,
+      edit && guessed.length > 1 ? `<button class="btn sm ghost" data-allguess>Accept all ${guessed.length} guesses</button>` : '')}
     ${section('pay', 'Checks, Zelle &amp; app payments', 'Counted as expenses and on the 1099 list. Type who a check was made out to and it goes into the check register; Ledger remembers that payee next time.', payRows, g.pay)}
     ${section('card', 'Credit card payments', 'Paying off a card moves money between your own accounts, so it isn\'t an expense: the purchases on the card statement are.', cardRows, g.card,
       edit ? '<button class="btn sm ghost" data-confirm="card">Looks right</button>' : '')}
@@ -109,6 +120,14 @@ export function render(el, opts) {
       await opts.reload();
       toast(`Check #${tr.dataset.no} to ${payee} filed as ${r.category}.`);
     } catch (e) { toast(e.message); b.disabled = false; }
+  });
+  $$('[data-yes]', el).forEach(b => b.onclick = () => opts.fileTx(b.closest('tr').dataset.id, b.dataset.yes));
+  $('[data-allguess]', el)?.addEventListener('click', async () => {
+    const by = new Map();
+    for (const t of guessed) by.set(known(t), [...(by.get(known(t)) || []), t.id]);
+    for (const [category, ids] of by) await api(B('/transactions/bulk'), { json: { ids, category } });
+    await opts.reload();
+    toast(`Filed ${guessed.length} large items as Ledger guessed.`);
   });
   $$('[data-confirm]', el).forEach(b => b.onclick = async () => {
     const ids = g[b.dataset.confirm].map(t => t.id);
