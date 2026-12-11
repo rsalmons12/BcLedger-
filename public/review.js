@@ -40,14 +40,22 @@ export const count = data => { const g = groups(data); return g.large.length + g
 
 // el: the panel. opts: { data, catOptions, fileTx(id, cat), reload, showCategory(cat) }
 export function render(el, opts) {
-  const { data } = opts;
+  const { search } = opts;
+  // While searching, only the items to review that match.
+  const data = search ? { ...opts.data, transactions: opts.data.transactions.filter(search.match) } : opts.data;
   const g = groups(data);
   const total = g.large.length + g.pay.length + g.card.length + g.claude.length + g.unc.length;
-  el.hidden = !total;
-  if (!total) return;
+  const all = search ? count(opts.data) : total;
+  el.hidden = !all;
+  if (!all) return;
+  if (!total) {
+    el.innerHTML = `<div class="ph"><h2>To review</h2><span class="hint">Nothing to review matches “${esc(search.q)}”. ${all} item${all === 1 ? '' : 's'} left in all. <a href="#" id="rvclear">Show them</a></span></div>`;
+    $('#rvclear', el).onclick = e => { e.preventDefault(); search.clear(); };
+    return;
+  }
   const edit = can('write');
   // Earlier named checks, to guess recurring ones (same amount → probably the same payee).
-  const named = data.transactions.filter(t => t.check_no && t.payee).sort((a, b) => b.date.localeCompare(a.date));
+  const named = opts.data.transactions.filter(t => t.check_no && t.payee).sort((a, b) => b.date.localeCompare(a.date));
   const guess = t => named.find(n => Math.abs(n.amount - t.amount) < 0.005);
   const crew = data.contractors || [];
   // Your contractors first, then everyone a check has been written to.
@@ -100,7 +108,7 @@ export function render(el, opts) {
     </div>` : '';
 
   el.innerHTML = `
-    <div class="ph"><h2>To review</h2><span class="hint">${total} item${total === 1 ? '' : 's'} Ledger wasn't sure about. Everything else is already filed.</span></div>
+    <div class="ph"><h2>To review</h2><span class="hint">${search ? `<b>${total} of ${all}</b> match “${esc(search.q)}”. <a href="#" id="rvclear">Show all ${all}</a>` : `${total} item${total === 1 ? '' : 's'} Ledger wasn't sure about. Everything else is already filed.`}</span></div>
     <datalist id="rvpayees">${payees.map(p => `<option value="${esc(p)}">`).join('')}</datalist>
     ${section('large', 'Large items to sort', 'Money out over $5,000. Type who it went to and pick a category. Counted as expenses until you sort them. Money you lent goes under Loans to others; equipment, vehicles and property usually get depreciated: tell your CPA about those.', largeRows, g.large,
       edit && guessed.length > 1 ? `<button class="btn sm ghost" data-allguess>Accept all ${guessed.length} guesses</button>` : '')}
@@ -112,6 +120,7 @@ export function render(el, opts) {
       edit ? '<button class="btn sm ghost" data-confirm="claude">Looks right</button>' : '')}
     ${section('unc', 'Need a category', 'Pick one, and who it went to if you know. Ledger files everything else from the same place the same way, now and on future uploads.', pickRows(g.unc, true), g.unc)}`;
 
+  $('#rvclear', el)?.addEventListener('click', e => { e.preventDefault(); search.clear(); });
   $('[data-crew]', el)?.addEventListener('click', () => contractors.open(data, opts.reload));
   // Picking one of your contractors fills in their kind of work.
   $$('.rvpayee', el).forEach(i => i.addEventListener('input', () => {

@@ -138,7 +138,8 @@ function renderSuspect() {
 }
 
 function renderReview() {
-  review.render($('#review'), { data: S.data, catOptions: (sel, blank) => catOptions(sel, blank), fileTx, reload: load,
+  const words = searchWords();
+  review.render($('#review'), { data: S.data, search: words.length ? { q: S.q.trim(), match: t => matches(t, words), clear: () => setSearch('') } : null, catOptions: (sel, blank) => catOptions(sel, blank), fileTx, reload: load,
     showCategory: c => { S.cat = c; S.period = 'all'; S.lim = 500; render(); $('#txsec').scrollIntoView({ behavior: 'smooth' }); } });
 }
 
@@ -234,13 +235,17 @@ function renderFilters() {
 // word has to match somewhere: description, payee, note, category, account, check number or amount.
 const squash = s => String(s || '').toLowerCase().replace(/[^a-z0-9.]+/g, '');
 const searchText = t => squash([t.description, t.payee, t.note, t.category, t.account, t.check_no && `check${t.check_no}`].join(' '));
+// Banks print the same service in different ways.
+const ALIASES = { cashapp: ['cashapp', 'sqcash', 'squarecash', 'sqc'], squarecash: ['cashapp', 'sqcash', 'squarecash', 'sqc'], venmo: ['venmo'], zelle: ['zelle'],
+  paypal: ['paypal'], amazon: ['amazon', 'amzn'], amzn: ['amazon', 'amzn'], check: ['check', 'chk'], wire: ['wire'] };
 function matches(t, words) {
   if (!words.length) return true;
   const text = searchText(t), amt = Math.abs(t.amount).toFixed(2);
   return words.every(w => {
     const n = w.replace(/[$,]/g, '');
     if (/^\d+(\.\d{1,2})?$/.test(n) && (amt === Number(n).toFixed(2) || amt.startsWith(n))) return true;
-    return text.includes(squash(w));
+    const q = squash(w);
+    return (ALIASES[q] || [q]).some(a => text.includes(a));
   });
 }
 const searchWords = () => S.q.trim().split(/\s+/).filter(Boolean);
@@ -344,8 +349,10 @@ function setSearch(q, jump) {
   S.q = q; S.lim = 200;
   $('#q').value = q; $('#topq').value = q;
   if (location.hash && location.hash !== '#overview') location.hash = '#overview';
+  renderReview();
   renderTable();
-  if (jump) $('#txsec').scrollIntoView({ behavior: 'smooth', block: 'start' });
+  // Jump to what's left to sort, if any of it matches; otherwise to the full list.
+  if (jump) (q && !$('#review').hidden && $('#review .rvgroup') ? $('#review') : $('#txsec')).scrollIntoView({ behavior: 'smooth', block: 'start' });
 }
 $('#q').oninput = e => setSearch(e.target.value);
 let topTimer;
