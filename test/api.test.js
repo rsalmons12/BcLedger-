@@ -818,3 +818,12 @@ test('PDF check tables: two checks on one line become two checks', async () => {
     'Checks paid', '07/09 204* 1,200.00', '08/01 99,000.00 08/02 1,000.00']).rows;
   assert.deepEqual(bal.map(r => r.description), ['STRIPE TRANSFER', 'CHECK 204'], 'balances are not transactions');
 });
+
+test('Statement file names with month/year become a plain account name', async () => {
+  const { accountFromFile } = await import('../lib/categorize.js');
+  for (const n of ['11/2026eStmt', '112026eStmt', 'Nov2026eStmt', '7-26eStmt']) assert.equal(accountFromFile(n), 'Bank account');
+  assert.equal(accountFromFile('Capital One Visa x4421 (1)'), 'Capital One Visa x4421');
+  const { parsePDFLines } = await import('../lib/parse.js');
+  const { rows } = parsePDFLines(['11/04 1184* -1,200.00 11/16/26 1188 -22,700.00'], 2026);
+  assert.deepEqual(rows.map(r => [r.description, r.amount]), [['CHECK 1184', -1200], ['CHECK 1188', -22700]]);
+});
