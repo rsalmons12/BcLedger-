@@ -3,10 +3,11 @@ import { Router } from 'express';
 import { createBook, tx } from '../lib/db.js';
 import { hashPassword, tempPassword, validEmail } from '../lib/auth.js';
 import { ROLES, can, need } from '../lib/access.js';
+import { cleanProfile } from '../lib/profile.js';
 
 const cleanBook = b => ({
   id: b.id, name: b.name, kind: b.kind, legal_name: b.legal_name, address: b.address, email: b.email,
-  phone: b.phone, invoice_footer: b.invoice_footer, next_invoice_no: b.next_invoice_no,
+  phone: b.phone, invoice_footer: b.invoice_footer, next_invoice_no: b.next_invoice_no, profile: cleanProfile(b.profile || {}),
 });
 
 export function booksRoutes(pool, loadBook) {
@@ -37,9 +38,11 @@ export function booksRoutes(pool, loadBook) {
     }
     if (req.body?.next_invoice_no !== undefined) b.next_invoice_no = Math.max(1, parseInt(req.body.next_invoice_no, 10) || 1);
     if (!b.name.trim()) return res.status(400).json({ error: 'Name required.' });
-    await pool.query(`UPDATE books SET name=$2, legal_name=$3, address=$4, email=$5, phone=$6, invoice_footer=$7, next_invoice_no=$8 WHERE id=$1`,
-      [b.id, b.name.trim(), b.legal_name, b.address, b.email, b.phone, b.invoice_footer, b.next_invoice_no]);
-    res.json({ ok: true });
+    // The CPA profile: merged over what's saved, so a form that sends part of it keeps the rest.
+    const profile = req.body?.profile && typeof req.body.profile === 'object' ? cleanProfile({ ...(req.book.profile || {}), ...req.body.profile }) : null;
+    await pool.query(`UPDATE books SET name=$2, legal_name=$3, address=$4, email=$5, phone=$6, invoice_footer=$7, next_invoice_no=$8, profile = COALESCE($9, profile) WHERE id=$1`,
+      [b.id, b.name.trim(), b.legal_name, b.address, b.email, b.phone, b.invoice_footer, b.next_invoice_no, profile && JSON.stringify(profile)]);
+    res.json({ ok: true, profile });
   });
 
   r.delete('/api/b/:bookId', loadBook, need('owner'), async (req, res) => {

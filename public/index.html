@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>BC Book Ledger</title>
-<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%23ff4a1c'/%3E%3Crect x='7' y='17' width='4' height='8' fill='%23111'/%3E%3Crect x='14' y='11' width='4' height='14' fill='%23111'/%3E%3Crect x='21' y='6' width='4' height='19' fill='%23111'/%3E%3C/svg%3E">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%2386dc72'/%3E%3Crect x='7' y='17' width='4' height='8' fill='%23111'/%3E%3Crect x='14' y='11' width='4' height='14' fill='%23111'/%3E%3Crect x='21' y='6' width='4' height='19' fill='%23111'/%3E%3C/svg%3E">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Instrument+Sans:wght@400;500;600;700&family=Sofia+Sans+Condensed:wght@700;800&display=swap" rel="stylesheet">
@@ -17,7 +17,7 @@
   <select id="bookpick" class="bookpick"></select>
   <div class="topctl">
     <label class="sr" for="topq">Search</label>
-    <input type="search" id="topq" class="topq" placeholder="Search: cash app, zelle, 1200…" autocomplete="off">
+    <input type="search" id="topq" class="topq" placeholder="Search: cash app, zelle, 1200, over 100k…" autocomplete="off">
     <label class="sr" for="period">Period</label>
     <select id="period"></select>
     <button class="btn ghost" id="undobtn" title="Undo the last change (Ctrl+Z)" disabled>↶ Undo</button>
@@ -39,6 +39,7 @@
   <a href="#invoices">Invoices</a>
   <a href="#reports">Reports</a>
   <a href="#yearend" id="yetab">Year-end</a>
+  <a href="#cpa" id="cpatab">CPA review</a>
   <a href="#budgets">Budgets</a>
   <a href="#documents">Receipts &amp; files</a>
   <a href="#settings">Business &amp; people</a>
@@ -62,6 +63,7 @@
     <div class="kpis" id="kpis"></div>
   </section>
 
+  <section class="band claudeband" id="claudebar" hidden></section>
   <section class="band suspectband" id="suspect" hidden></section>
   <section class="band review" id="review" hidden></section>
 
@@ -79,9 +81,9 @@
   </section>
 
   <section class="band txsec" id="txsec">
-    <div class="ph"><h2>Transactions</h2><span class="hint" id="txcount"></span></div>
+    <div class="ph"><h2>Transactions</h2><span class="dirpick" id="dirpick" role="group" aria-label="Show"><button type="button" data-dir="" class="on">All</button><button type="button" data-dir="in">Money in</button><button type="button" data-dir="out">Money out</button></span><span class="hint" id="txcount"></span></div>
     <div class="toolbar">
-      <input type="search" id="q" placeholder="Search names, payees, notes, amounts" aria-label="Search">
+      <input type="search" id="q" placeholder="Search names, payees, notes, amounts, over 100k" aria-label="Search">
       <select id="fcat" aria-label="Category filter"></select>
       <select id="facct" aria-label="Account filter"></select>
       <button class="btn ghost w" id="addtx">Add transaction</button>
@@ -139,6 +141,7 @@
 <div class="view" data-view="invoices" hidden><section class="band" id="invoicesView"></section></div>
 <div class="view" data-view="reports" hidden><section class="band" id="reportsView"></section></div>
 <div class="view" data-view="yearend" hidden><section class="band" id="yearendView"></section></div>
+<div class="view" data-view="cpa" hidden><section class="band" id="cpaView"></section></div>
 <div class="view" data-view="budgets" hidden><section class="band" id="budgetsView"></section></div>
 <div class="view" data-view="documents" hidden><section class="band" id="documentsView"></section></div>
 <div class="view" data-view="settings" hidden><section class="band" id="settingsView"></section></div>

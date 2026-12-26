@@ -5,16 +5,33 @@ import crypto from 'node:crypto';
 import path from 'node:path';
 import { tx } from '../lib/db.js';
 import { need } from '../lib/access.js';
-import { categorizeFor, merchantKey, normalize, resolveCategory, LARGE, LARGE_CAT, accountFromFile } from '../lib/categorize.js';
-import { parseCSVText, parseRows, parseOFX, parsePDFLines, xlsxToRows, pdfToLines, guessFlip, balanceCheck } from '../lib/parse.js';
-import { aiEnabled, extractFromPDF, categorizeWithClaude, decideWriteOffs } from '../lib/ai.js';
+import { categorizeFor, merchantKey, namesSomeone, paymentKey, normalize, notOwnCheck, resolveCategory, LARGE, LARGE_CAT, accountFromFile, unclearAccount } from '../lib/categorize.js';
+import { parseCSVText, parseRows, parseOFX, parsePDFLines, xlsxToRows, pdfToLines, guessFlip, balanceCheck, statementInfo } from '../lib/parse.js';
+import { runningJobs, asJob } from '../lib/jobs.js';
+import { aiEnabled, aiProblem, extractFromPDF, categorizeWithClaude, decideWriteOffs } from '../lib/ai.js';
 import { sendXLSX } from '../lib/table.js';
 import { writeOff } from '../lib/writeoff.js';
 
 const SOURCES = ['auto', 'rule', 'claude', 'manual', 'final'];
 
 // "CHECK 1042", "CHK #1042", "Check No. 1042" → "1042"
+// Read the period and account number of every kept PDF statement that hasn't been read for
+// them yet (statements uploaded before Ledger looked for them). Each is read once.
+export async function fillStatementInfo(pool, bookId) {
+  const { rows: todo } = await pool.query(`SELECT i.id, i.filename, i.account FROM imports i WHERE i.book_id = $1 AND NOT i.info_read ORDER BY i.id LIMIT 60`, [bookId]);
+  for (const imp of todo) {
+    let info = { from: null, to: null, last4: null };
+    if (/\.pdf$/i.test(imp.filename)) {
+      const { rows: [file] } = await pool.query('SELECT data FROM attachments WHERE book_id = $1 AND lower(statement_account) = lower($2) AND filename = $3 ORDER BY id DESC LIMIT 1', [bookId, imp.account, imp.filename]);
+      if (file) info = statementInfo(await pdfToLines(file.data).catch(() => []));
+    }
+    await pool.query('UPDATE imports SET period_from = COALESCE(period_from, $2), period_to = COALESCE(period_to, $3), acct_last4 = COALESCE(acct_last4, $4), info_read = true WHERE id = $1',
+      [imp.id, info.from, info.to, info.last4]);
+  }
+}
+
 export function checkNumber(description) {
+  if (notOwnCheck(description)) return null; // a cashier's check, money order or returned item
   const m = String(description).match(/\b(?:check|chk|ck|cheque)\s*(?:no\.?|number|num|#)?\s*#?\s*0*(\d{1,10})\b/i);
   return m ? m[1] : null;
 }
@@ -29,29 +46,45 @@ export function ledgerRoutes(pool, loadBook) {
   const categories = bookId => all('SELECT name, kind, tax_line, budget FROM categories WHERE book_id = $1 ORDER BY sort, name', [bookId]);
   const categoryNames = async bookId => (await categories(bookId)).map(c => c.name);
   const rulesFor = bookId => all('SELECT id, pattern, category, origin, created_at FROM rules WHERE book_id = $1 ORDER BY created_at DESC, id DESC', [bookId]);
-  const orderedRules = async bookId => (await rulesFor(bookId)).sort((a, b) => (a.origin === b.origin ? b.pattern.length - a.pattern.length : a.origin === 'you' ? -1 : 1));
+  // Rules you set up first, then ones learned from your clicks, then Claude's; longest match first within each.
+  const RANK = { you: 0, learned: 1, claude: 2 };
+  const orderedRules = async bookId => (await rulesFor(bookId)).sort((a, b) => (a.origin === b.origin ? b.pattern.length - a.pattern.length : RANK[a.origin] - RANK[b.origin]));
 
   // Your rules first; then anything over $5,000 going out waits for a look (with Ledger's
   // guess kept); then Claude's rules and the built-in keywords.
   // Card payments, transfers, checks and Zelle keep their own buckets.
   const OWN_BUCKET = ['Transfers', 'Credit card payments', 'Checks & payments to review', 'Owner draw', 'Loans to others', 'Loans received', 'Charitable donations'];
-  function fileIt(desc, amount, rules, names, account) {
+  // Rules the owner set up on purpose (origin 'you') file by themselves. A rule learned from
+  // one click (origin 'learned') only suggests: the line stays where Ledger would put it on its
+  // own, with the owner's category pre-filled in To review, and nothing moves until they click.
+  // apply: the owner is saving this very transaction (naming a check, adding cash), so a learned
+  // rule is used outright.
+  function fileIt(desc, amount, rules, names, account, { apply = false } = {}) {
     const n = normalize(desc);
-    const rule = rules.find(x => n.includes(x.pattern) && names.includes(x.category));
-    if (rule?.origin === 'you') return { category: rule.category, source: 'rule', guess: null };
+    const set = rules.find(x => x.origin === 'you' && n.includes(x.pattern) && names.includes(x.category));
+    if (set) return { category: set.category, source: 'rule', guess: null };
+    const mine = rules.find(x => x.origin === 'learned' && n.includes(x.pattern) && names.includes(x.category));
+    if (mine && apply) return { category: mine.category, source: 'rule', guess: null };
+    const rule = rules.find(x => x.origin === 'claude' && n.includes(x.pattern) && names.includes(x.category));
     const f = rule ? { category: rule.category, source: 'claude' } : { category: categorizeFor(desc, amount, names, account), source: 'auto' };
-    if (Number(amount) < -LARGE && names.includes(LARGE_CAT) && !OWN_BUCKET.includes(f.category)) return { category: LARGE_CAT, source: 'auto', guess: f.category };
+    const big = Number(amount) < -LARGE && names.includes(LARGE_CAT);
+    if (mine) {
+      if (f.category === mine.category && !big) return { category: mine.category, source: 'rule', guess: null }; // Ledger agrees anyway
+      return { category: big ? LARGE_CAT : f.category, source: 'auto', guess: mine.category };
+    }
+    if (big && !OWN_BUCKET.includes(f.category)) return { category: LARGE_CAT, source: 'auto', guess: f.category };
     return { ...f, guess: null };
   }
 
   // When someone files a transaction by hand, remember that merchant and file the others like it.
   // Returns the rules made, and how many other transactions moved.
   // Remember a payee typed by hand (a check's "pay to"), so their next Zelle or bank payment files itself.
-  async function learnPayee(bookId, payee, category) {
+  async function learnPayee(bookId, payee, category, origin = 'learned') {
     const key = merchantKey(payee);
     if (['Uncategorized', 'Checks & payments to review', LARGE_CAT].includes(category) || key.length < 3 || /\d/.test(key)) return;
-    await pool.query(`INSERT INTO rules (book_id, pattern, category, origin) VALUES ($1, $2, $3, 'you')
-      ON CONFLICT (book_id, pattern) DO UPDATE SET category = excluded.category, origin = 'you'`, [bookId, key, category]);
+    await pool.query(`INSERT INTO rules (book_id, pattern, category, origin) VALUES ($1, $2, $3, $4)
+      ON CONFLICT (book_id, pattern) DO UPDATE SET category = excluded.category,
+        origin = CASE WHEN rules.origin = 'you' OR excluded.origin = 'you' THEN 'you' ELSE excluded.origin END`, [bookId, key, category, origin]);
     await refile(bookId);
   }
   r.learnPayee = learnPayee;
@@ -68,8 +101,8 @@ export function ledgerRoutes(pool, loadBook) {
     let category = t.category, source = t.source;
     if (!['manual', 'final'].includes(t.source)) {
       const [rules, names] = await Promise.all([orderedRules(bookId), categoryNames(bookId)]);
-      let f = fileIt(payee, t.amount, rules, names, t.account);
-      if (f.category === 'Uncategorized' && memo) f = fileIt(`${payee} ${memo}`, t.amount, rules, names, t.account);
+      let f = fileIt(payee, t.amount, rules, names, t.account, { apply: true });
+      if (f.category === 'Uncategorized' && memo) f = fileIt(`${payee} ${memo}`, t.amount, rules, names, t.account, { apply: true });
       if (f.category !== 'Uncategorized') ({ category, source } = f);
     }
     await pool.query('UPDATE transactions SET payee = $3, check_no = $4, category = $5, source = $6, cleared_on = COALESCE(cleared_on, date) WHERE book_id = $1 AND id = $2', [bookId, t.id, payee, no, category, source]);
@@ -80,12 +113,18 @@ export function ledgerRoutes(pool, loadBook) {
   async function learn(bookId, ids, category) {
     if (['Uncategorized', 'Checks & payments to review', LARGE_CAT].includes(category)) return { learned: [], changed: 0 };
     const rows = await all('SELECT description FROM transactions WHERE book_id = $1 AND id = ANY($2::text[])', [bookId, ids]);
-    const keys = [...new Set(rows.filter(t => !checkNumber(t.description)).map(t => merchantKey(t.description)))]
+    // A line with only bank wording ("DEBIT", "DEPOSIT") names no one, so it teaches nothing.
+    const keys = [...new Set(rows.filter(t => !checkNumber(t.description) && namesSomeone(t.description)).map(t => merchantKey(t.description)))]
       .filter(k => k.length >= 3 && !/\d/.test(k)).slice(0, 200);
     if (!keys.length) return { learned: [], changed: 0 };
-    const { rows: made } = await pool.query(`INSERT INTO rules (book_id, pattern, category, origin) SELECT $1, p, $3, 'you' FROM unnest($2::text[]) AS p
-      ON CONFLICT (book_id, pattern) DO UPDATE SET category = excluded.category, origin = 'you' RETURNING id, pattern`, [bookId, keys, category]);
-    return { learned: made, changed: await refile(bookId) };
+    const { rows: made } = await pool.query(`INSERT INTO rules (book_id, pattern, category, origin) SELECT $1, p, $3, 'learned' FROM unnest($2::text[]) AS p
+      ON CONFLICT (book_id, pattern) DO UPDATE SET category = excluded.category,
+        origin = CASE WHEN rules.origin = 'you' THEN 'you' ELSE 'learned' END RETURNING id, pattern`, [bookId, keys, category]);
+    const changed = await refile(bookId);
+    // The others from the same place now have the owner's category pre-filled, waiting for a click.
+    const { rows: [{ n }] } = await pool.query(`SELECT COUNT(*)::int n FROM transactions WHERE book_id = $1 AND guess = $2 AND category <> guess
+      AND source NOT IN ('manual', 'final') AND NOT voided`, [bookId, category]);
+    return { learned: made, changed, suggested: n };
   }
 
   // Re-file everything nobody set by hand. Returns how many changed.
@@ -98,6 +137,8 @@ export function ledgerRoutes(pool, loadBook) {
     let moved = 0;
     for (const t of rows) {
       const f = fileIt(t.description, t.amount, rules, names, t.account);
+      // Already filed by one of the owner's rules before rules became suggestions: leave it.
+      if (t.source === 'rule' && f.guess === t.category) continue;
       if (f.category !== t.category || f.source !== t.source || f.guess !== t.guess) {
         ids.push(t.id); cats.push(f.category); srcs.push(f.source); guesses.push(f.guess);
         if (f.category !== t.category) moved++;
@@ -121,6 +162,7 @@ export function ledgerRoutes(pool, loadBook) {
       categories(id),
       rulesFor(id),
       all(`SELECT i.id, i.filename, i.account, i.added, i.skipped, i.created_at, i.stated, i.read_net::float AS read_net,
+             i.period_from::text AS period_from, i.period_to::text AS period_to, i.acct_last4,
              COUNT(t.id)::int AS remaining, MIN(t.date) AS first, MAX(t.date) AS last, COALESCE(SUM(t.amount), 0)::float AS net
            FROM imports i LEFT JOIN transactions t ON t.import_id = i.id AND t.book_id = i.book_id
            WHERE i.book_id = $1 GROUP BY i.id ORDER BY i.id DESC`, [id]),
@@ -133,30 +175,40 @@ export function ledgerRoutes(pool, loadBook) {
     // Lines skipped as already in the books belong to another statement, so use what was read then.
     for (const i of imports) { i.check = balanceCheck(i.stated, i.skipped && i.read_net !== null ? i.read_net : i.net); delete i.stated; delete i.read_net; delete i.net; }
     const catOf = Object.fromEntries(cats.map(c => [c.name, c]));
-    for (const t of transactions) { t.files = files[t.id] || 0; t.wo = writeOff(t, catOf[t.category], req.book.kind); delete t.wo_decision; }
-    res.json({ ai: aiEnabled(), categories: cats, rules, imports, transactions, contractors });
+    for (const t of transactions) { const who = t.amount < 0 && paymentKey(t.description); if (who) t.who = who; t.files = files[t.id] || 0; t.wo = writeOff(t, catOf[t.category], req.book.kind); delete t.wo_decision; }
+    res.json({ ai: aiEnabled(), aiProblem: aiProblem(), jobs: runningJobs(req.book.id), categories: cats, rules, imports, transactions, contractors });
   });
 
   // Step 1: read statement files and show what was found.
   // Step 1: read statements or any report and show what was found. A person can
   // correct which column is which (mapping) and send the same file again.
-  r.post(`${B}/preview`, upload.array('files'), async (req, res) => {
+  // Reading statements with Claude can take minutes: it runs as a background job once the files are in.
+  r.post(`${B}/preview`, upload.array('files'), asJob, async (req, res) => {
     let mapping = null;
     try { mapping = req.body?.mapping ? JSON.parse(req.body.mapping) : null; } catch { mapping = null; }
     const names = await categoryNames(req.book.id);
     const known = (await all('SELECT DISTINCT account FROM transactions WHERE book_id = $1', [req.book.id])).map(r => r.account);
+    // Accounts already in the books by the last 4 digits their statements show.
+    const byLast4 = new Map();
+    for (const x of await all(`SELECT account, acct_last4 FROM imports WHERE book_id = $1 AND acct_last4 IS NOT NULL ORDER BY id`, [req.book.id]))
+      if (!unclearAccount(x.account) && !byLast4.has(x.acct_last4)) byLast4.set(x.acct_last4, x.account);
     const results = [];
     for (const f of req.files || []) {
       const name = Buffer.from(f.originalname, 'latin1').toString('utf8');
       const ext = path.extname(name).toLowerCase();
       // Same account name as one already in the books, whatever its capitals.
       const guess = accountFromFile(path.basename(name, ext));
-      const account = known.find(k => k.toLowerCase() === guess.toLowerCase()) || guess;
+      let account = known.find(k => k.toLowerCase() === guess.toLowerCase()) || guess;
       try {
-        let parsed, method, table = null, pdfText = null;
+        let parsed, method, table = null, pdfText = null, info = null;
         if (ext === '.pdf' || f.mimetype === 'application/pdf') {
           ({ parsed, method } = await readPDF(f.buffer, name));
-          if (!parsed.rows.length) pdfText = await pdfToLines(f.buffer).catch(() => []);
+          const lines = await pdfToLines(f.buffer).catch(() => []);
+          if (!parsed.rows.length) pdfText = lines;
+          info = statementInfo(lines);
+          // The statement names its account: use the one already in the books, or "Account ending 1234".
+          if (info.last4 && (unclearAccount(account) || account === 'Bank account' || !known.some(k => k.toLowerCase() === account.toLowerCase())))
+            account = byLast4.get(info.last4) || (unclearAccount(account) || account === 'Bank account' ? `Account ending ${info.last4}` : account);
         } else if (ext === '.xls') {
           throw new Error('Old .xls files can’t be read. Open it in Excel and save as .xlsx or .csv.');
         } else if (ext === '.xlsx' || f.buffer.subarray(0, 2).toString() === 'PK') {
@@ -178,8 +230,10 @@ export function ledgerRoutes(pool, loadBook) {
         }
         const rows = parsed.rows.filter(x => x.date && Number.isFinite(x.amount) && x.amount !== 0);
         const net = rows.reduce((a, x) => a + x.amount, 0);
-        results.push({ name, account, method, rows, stated: parsed.stated || null, check: balanceCheck(parsed.stated, net), flip: guessFlip(rows, parsed.hasDebitCredit), columns, sample, map, start, rowCount: table ? table.length : null,
-          error: rows.length ? null : table ? 'Ledger couldn’t tell which columns are the date and amount. Pick them below.'
+        // A statement for a month with no activity: nothing to add, but its month is covered.
+        const quiet = !rows.length && !!info?.from && (!parsed?.stated || Math.abs(parsed.stated.end - parsed.stated.begin) < 0.005);
+        results.push({ name, account, info, quiet, method, rows, stated: parsed.stated || null, check: balanceCheck(parsed.stated, net), flip: guessFlip(rows, parsed.hasDebitCredit), columns, sample, map, start, rowCount: table ? table.length : null,
+          error: rows.length || quiet ? null : table ? 'Ledger couldn’t tell which columns are the date and amount. Pick them below.'
             : pdfText && pdfText.join('').replace(/\s/g, '').length < 200
               ? `This PDF is a picture (a scan), with no text in it. ${aiEnabled() ? 'Claude couldn’t read it either: try a clearer copy, or download the statement from your bank’s website again.' : 'Ledger needs Claude to read scanned statements: connect Claude on Render (ANTHROPIC_API_KEY), or download a CSV or a new PDF from your bank’s website.'}`
               : pdfText ? `Ledger couldn’t find the transactions in this statement’s layout.${aiEnabled() ? '' : ' Connecting Claude on Render (ANTHROPIC_API_KEY) fixes this for any layout; or download a CSV from your bank’s website.'}` : 'No transactions found in this file.',
@@ -238,12 +292,12 @@ export function ledgerRoutes(pool, loadBook) {
       // A check whose picture showed who it was made out to.
       const payee = no && amount < 0 && String(x.payee || '').trim() ? String(x.payee).trim().slice(0, 120) : null;
       let f = given ? { category: given, source: 'manual' } : null;
-      if (!f && payee) { f = fileIt(payee, amount, rules, names, account); if (f.category === 'Uncategorized') f = null; }
+      if (!f && payee) { f = fileIt(payee, amount, rules, names, account); if (f.category === 'Uncategorized' && !f.guess) f = null; }
       f ||= fileIt(description, amount, rules, names, account);
       cols.id.push(crypto.createHash('sha1').update(`${base}#${n}`).digest('hex').slice(0, 20));
       cols.date.push(date); cols.description.push(description); cols.amount.push(amount);
       cols.category.push(f.category); cols.source.push(f.source); cols.guess.push(f.guess || null);
-      cols.payee.push(payee); cols.check_no.push(payee ? no : null);
+      cols.payee.push(payee); cols.check_no.push(payee && no ? no : null);
     }
     if (!cols.id.length) return { added: 0, total: dupes, ids: [], cleared, locked };
     const ins = await c.query(
@@ -270,9 +324,14 @@ export function ledgerRoutes(pool, loadBook) {
         const { added, total, cleared, locked } = await insertRows(c, bookId, imp.id, account, rows, rules, names);
         const stated = f.stated && Number.isFinite(+f.stated.begin) && Number.isFinite(+f.stated.end) ? { begin: +f.stated.begin, end: +f.stated.end } : null;
         const readNet = Math.round(rows.reduce((a, x) => a + (Number(x.amount) || 0), 0) * 100) / 100;
-        if (added || cleared) await c.query('UPDATE imports SET added = $1, skipped = $2, stated = $4, read_net = $5 WHERE id = $3', [added, total - added, imp.id, stated, readNet]);
+        const okDate = d => (/^\d{4}-\d{2}-\d{2}$/.test(String(d || '')) ? d : null);
+        const info = f.info || {};
+        await c.query('UPDATE imports SET period_from = $2, period_to = $3, acct_last4 = $4, info_read = true WHERE id = $1',
+          [imp.id, okDate(info.from), okDate(info.to), /^\d{4}$/.test(String(info.last4 || '')) ? info.last4 : null]);
+        const quiet = !!f.quiet && !!okDate(info.from);
+        if (added || cleared || quiet) await c.query('UPDATE imports SET added = $1, skipped = $2, stated = $4, read_net = $5 WHERE id = $3', [added, total - added, imp.id, stated, readNet]);
         else await c.query('DELETE FROM imports WHERE id = $1', [imp.id]);
-        out.push({ name: f.name, account, added, skipped: total - added, cleared, locked, importId: added ? imp.id : null });
+        out.push({ name: f.name, account, added, skipped: total - added, cleared, locked, importId: added || quiet ? imp.id : null });
       }
       return out;
     });
@@ -292,7 +351,7 @@ export function ledgerRoutes(pool, loadBook) {
     if (!String(description || '').trim()) return res.status(400).json({ error: 'Add a description.' });
     const [rules, names] = await Promise.all([orderedRules(bookId), categoryNames(bookId)]);
     const id = 'm' + crypto.randomBytes(9).toString('hex');
-    const f = category && names.includes(category) ? { category, source: 'manual' } : fileIt(description, amount, rules, names);
+    const f = category && names.includes(category) ? { category, source: 'manual' } : fileIt(description, amount, rules, names, undefined, { apply: true });
     await pool.query(`INSERT INTO transactions (book_id, id, account, date, description, amount, category, source, note)
       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
       [bookId, id, String(account || 'Cash').slice(0, 80), date, String(description).slice(0, 300), Math.round(amount * 100) / 100, f.category, f.source, String(note || '').slice(0, 500)]);
@@ -303,6 +362,17 @@ export function ledgerRoutes(pool, loadBook) {
     const bookId = req.book.id;
     const { category, note } = req.body || {};
     let taught = { learned: [], changed: 0 };
+    // The statement was read the wrong way round for this line: money in shown as out, or out as in.
+    if (req.body?.flip) {
+      const [t] = await all('SELECT description, amount::float, account, source FROM transactions WHERE book_id = $1 AND id = $2', [bookId, req.params.id]);
+      if (!t) return res.status(404).json({ error: 'Not found' });
+      const amount = -t.amount;
+      let f = { category: undefined };
+      if (!['manual', 'final'].includes(t.source)) f = fileIt(t.description, amount, await orderedRules(bookId), await categoryNames(bookId), t.account);
+      await pool.query(`UPDATE transactions SET amount = $3, category = COALESCE($4, category), source = COALESCE($5, source), guess = $6 WHERE book_id = $1 AND id = $2`,
+        [bookId, req.params.id, amount, f.category ?? null, f.category ? f.source : null, f.category ? f.guess ?? null : null]);
+      if (category === undefined && note === undefined) return res.json({ ok: true, amount, category: f.category });
+    }
     // Who a Zelle, Cash App or other payment went to (for the 1099 list).
     if (req.body?.payee !== undefined) {
       const payee = String(req.body.payee || '').trim().slice(0, 120);
@@ -366,8 +436,9 @@ export function ledgerRoutes(pool, loadBook) {
   const noWords = d => !/[a-z]{2,}/i.test(String(d).replace(/\b(check|chk)\b/gi, '')) && !/^(check|chk)\s*#?\s*\d+$/i.test(String(d).trim());
   const unclear = a => !/[a-z]/i.test(a) || accountFromFile(a) === 'Bank account' && a !== 'Bank account';
 
-  r.post(`${B}/repair`, async (req, res) => {
-    const bookId = req.book.id;
+  // Fix my books: read kept PDF statements again (with Claude when it's on), split checks run
+  // together, drop balance lines and lines imported twice. Also run by "Let Claude do it".
+  async function repairBooks(bookId) {
     const [rules, names] = await Promise.all([orderedRules(bookId), categoryNames(bookId)]);
     const [bk] = await all('SELECT closed_through::text AS closed FROM books WHERE id = $1', [bookId]);
     const open = t => !bk.closed || t.date > bk.closed;
@@ -404,7 +475,9 @@ export function ledgerRoutes(pool, loadBook) {
       const net = list => list.reduce((a, t) => a + t.amount, 0);
       const stated = parsed.stated || imp.stated;
       const before = balanceCheck(stated, net(old)), after = balanceCheck(stated, net(rows));
-      const better = after ? !before || after.off <= before.off : old.some(t => noWords(t.description));
+      // Only replace what's in the books with a reading that is provably no worse: it balances
+      // against the statement, or comes strictly closer than the old lines did.
+      const better = after ? after.ok || !before || after.off < before.off : old.some(t => noWords(t.description));
       if (!better || (!gone.length && !fresh.length)) {
         if (parsed.stated) await pool.query('UPDATE imports SET stated = $2 WHERE id = $1', [imp.id, parsed.stated]);
         continue;
@@ -461,8 +534,10 @@ export function ledgerRoutes(pool, loadBook) {
     out.dups = copies.length;
 
     const accounts = Object.entries(per).filter(([a]) => unclear(a)).map(([name]) => ({ name, n: txs.filter(t => t.account === name && !copies.includes(t)).length })).filter(a => a.n);
-    res.json({ ...out, unclear: accounts, removed, added });
-  });
+    return { ...out, unclear: accounts, removed, added };
+  }
+  r.repair = repairBooks;
+  r.post(`${B}/repair`, async (req, res) => res.json(await repairBooks(req.book.id)));
 
   // Rename an account (or fold it into another one). Lines already in the other account are not doubled.
   r.post(`${B}/accounts/rename`, async (req, res) => {
@@ -511,7 +586,7 @@ export function ledgerRoutes(pool, loadBook) {
   // What Ledger would file this as (used while typing a check's payee).
   r.get(`${B}/suggest-category`, async (req, res) => {
     const [rules, names] = await Promise.all([orderedRules(req.book.id), categoryNames(req.book.id)]);
-    res.json(fileIt(String(req.query.description || ''), Number(req.query.amount) || -1, rules, names));
+    res.json(fileIt(String(req.query.description || ''), Number(req.query.amount) || -1, rules, names, undefined, { apply: true }));
   });
 
   r.get(`${B}/suggest-rule`, (req, res) => res.json({ pattern: merchantKey(String(req.query.description || '')) }));
@@ -556,6 +631,29 @@ export function ledgerRoutes(pool, loadBook) {
     catch (e) { console.error(e); return res.status(502).json({ error: 'Claude request failed. Try again in a minute.' }); }
   });
 
+  // What Claude needs to sort like this owner: the business, and how the owner already files things.
+  async function sortingContext(bookId) {
+    const [[b], manual, own] = await Promise.all([
+      all('SELECT name, legal_name, profile FROM books WHERE id = $1', [bookId]),
+      all(`SELECT description, payee, category FROM transactions WHERE book_id = $1 AND source = 'manual' AND NOT voided
+        AND category NOT IN ('Uncategorized', 'Checks & payments to review', '${LARGE_CAT}') ORDER BY date DESC LIMIT 5000`, [bookId]),
+      all(`SELECT pattern, category FROM rules WHERE book_id = $1 AND origin = 'you' ORDER BY id`, [bookId]),
+    ]);
+    const p = b?.profile || {};
+    const tally = new Map();
+    for (const t of manual) {
+      const k = merchantKey(t.payee || t.description);
+      if (!k || k.length < 3) continue;
+      const m = tally.get(k) || new Map();
+      m.set(t.category, (m.get(t.category) || 0) + 1);
+      tally.set(k, m);
+    }
+    const examples = [...tally.entries()].map(([k, m]) => { const [c, n] = [...m.entries()].sort((x, y) => y[1] - x[1])[0]; return [k, c, n]; })
+      .sort((x, y) => y[2] - x[2]).slice(0, 150).map(([k, c]) => [k, c]);
+    return { business: { name: b?.legal_name || b?.name, industry: p.activity, entity: p.entity, notes: p.notes }, examples, rules: own.map(r => [r.pattern, r.category]) };
+  }
+  r.sortingContext = sortingContext;
+
   async function sortWithClaude(book) {
     const bookId = book.id;
     const todo = await all(`SELECT id, description, amount FROM transactions WHERE book_id = $1 AND source NOT IN ('manual', 'final') AND NOT voided
@@ -568,12 +666,21 @@ export function ledgerRoutes(pool, loadBook) {
     const uniq = [...byKey.values()].slice(0, 600);
     if (!uniq.length) return { sorted: 0, rules: 0 };
     const names = (await categoryNames(bookId)).filter(c => c !== 'Checks & payments to review' && c !== LARGE_CAT);
-    const cats = await categorizeWithClaude(uniq, names, book.kind);
-    const keep = uniq.map((u, i) => [u.key, cats[i]]).filter(([k, c]) => c && k.length >= 3);
+    const cats = await categorizeWithClaude(uniq, names, book.kind, await sortingContext(bookId));
+    // Only what Claude is sure of gets filed; the rest stays to review, with Claude's guess shown.
+    const keep = uniq.map((u, i) => [u.key, cats[i]?.sure ? cats[i].category : null]).filter(([k, c]) => c && k.length >= 3);
+    const unsure = uniq.map((u, i) => [u.key, cats[i] && !cats[i].sure ? cats[i].category : null]).filter(([, c]) => c);
     const ins = keep.length ? await pool.query(
       `INSERT INTO rules (book_id, pattern, category, origin) SELECT $1, p, c, 'claude'
        FROM unnest($2::text[], $3::text[]) AS v(p, c) ON CONFLICT DO NOTHING`, [bookId, keep.map(k => k[0]), keep.map(k => k[1])]) : { rowCount: 0 };
     await refile(bookId);
+    if (unsure.length) {
+      const guessOf = new Map(unsure);
+      const ids = [], gs = [];
+      for (const t of todo) { const g = guessOf.get(merchantKey(t.description)); if (g) { ids.push(t.id); gs.push(g); } }
+      if (ids.length) await pool.query(`UPDATE transactions t SET guess = v.g FROM unnest($2::text[], $3::text[]) AS v(id, g)
+        WHERE t.book_id = $1 AND t.id = v.id AND t.category = 'Uncategorized'`, [bookId, ids, gs]);
+    }
     const { rows: [{ n }] } = await pool.query("SELECT COUNT(*)::int n FROM transactions WHERE book_id = $1 AND category = 'Uncategorized'", [bookId]);
     return { sorted: Math.max(0, todo.length - n), rules: ins.rowCount };
   }

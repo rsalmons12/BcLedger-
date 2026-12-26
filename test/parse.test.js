@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { parseCSV, parseOFX, parsePDFLines, parseDate, parseAmount, guessFlip } from '../lib/parse.js';
-import { categorize, merchantKey } from '../lib/categorize.js';
+import { categorize, categorizeFor, merchantKey, BUSINESS_CATEGORIES } from '../lib/categorize.js';
 
 test('dates', () => {
   assert.equal(parseDate('11/04/2026'), '2026-11-04');
@@ -87,4 +87,94 @@ test('categorize', () => {
   assert.equal(categorize('HARBOR SUPPLY 4482', -10, [{ pattern: 'harbor supply', category: 'Shopping' }]), 'Shopping');
   assert.equal(merchantKey('POS DEBIT SQ *BLUE BOTTLE 0042 OAKLAND'), 'blue bottle');
   assert.equal(merchantKey('PAYPAL *KJMSTUDIO'), 'kjmstudio');
+});
+
+test('DoorDash is Meals in business books', () => {
+  const names = BUSINESS_CATEGORIES.map(([n]) => n);
+  for (const d of ['DOORDASH*CHIPOTLE', 'DD *DOORDASH SUBWAY', 'POS DEBIT DOORDASH*THAI BASIL'])
+    assert.equal(categorizeFor(d, -24.5, names), 'Meals', d);
+  // Personal books still call it dining.
+  assert.equal(categorize('DOORDASH*CHIPOTLE', -24.5, []), 'Dining');
+});
+
+test('PDF statement sections decide money in and out', () => {
+  const r = parsePDFLines([
+    'Deposits and Other Credits',
+    'POSTING DATE DESCRIPTION AMOUNT',
+    '08/01 DEPOSIT 11,250.00',
+    '08/04 DEBIT CARD CREDIT, AUT 073125 VISA DDA REF 45.71',
+    'Subtotal: 11,295.71',
+    'Withdrawals and Other Debits',
+    'POSTING DATE DESCRIPTION AMOUNT',
+    '08/14 WIRE TRANSFER FEE 15.00',
+    '08/15 WIRE TRANSFER OUTGOING, KA Management Inc 125,000.00',
+    '08/15 DEBIT 125,000.00',
+    'Deposit Account Statement Page 2 of 4', // a page header must not switch to money in
+    '08/20 WIRE TRANSFER OUTGOING, Andrea Gates 75,000.00',
+    '08/25 DEBIT POS AP, AUT 082425 DDA PURCHASE AP 418.99',
+    'Subtotal: 325,434.00',
+  ]);
+  const amt = d => r.rows.find(x => x.description.startsWith(d)).amount;
+  assert.equal(r.hasDebitCredit, true, 'no flipping the whole file');
+  assert.equal(amt('DEPOSIT'), 11250);
+  assert.equal(amt('DEBIT CARD CREDIT'), 45.71, 'a refund is money in');
+  assert.equal(amt('WIRE TRANSFER FEE'), -15);
+  assert.equal(amt('WIRE TRANSFER OUTGOING, KA'), -125000);
+  assert.equal(amt('WIRE TRANSFER OUTGOING, Andrea'), -75000, 'still money out after a page header');
+  assert.equal(amt('DEBIT POS AP'), -418.99);
+});
+
+test('PDF lines with no section go by their wording', () => {
+  const r = parsePDFLines(['08/01 DEPOSIT 9,000.00', '08/04 DEBIT CARD CREDIT, AUT 073125 VISA DDA REF 45.71', '08/05 DEBIT POS AP, AUT 080525 DDA PURCHASE AP 20.48']);
+  assert.deepEqual(r.rows.map(x => x.amount), [9000, 45.71, -20.48]);
+  assert.equal(r.hasDebitCredit, true);
+});
+
+test('Wires are payments to someone, wire fees are bank fees', () => {
+  const names = BUSINESS_CATEGORIES.map(([n]) => n);
+  assert.equal(categorizeFor('WIRE TRANSFER FEE', -15, names), 'Bank fees');
+  assert.equal(categorizeFor('WIRE TRANSFER OUTGOING, KA Management Inc', -125000, names), 'Uncategorized');
+  assert.equal(categorizeFor('ONLINE TRANSFER TO SAVINGS', -500, names), 'Transfers', 'moving your own money is still a transfer');
+  assert.equal(categorize('WIRE TRANSFER FEE', -15, []), 'Fees & interest');
+});
+
+test('cashier\'s checks, money orders, check orders and returned checks', () => {
+  const names = BUSINESS_CATEGORIES.map(([n]) => n);
+  const f = (d, a) => categorizeFor(d, a, names, 'Checking');
+  assert.equal(f('CHECK 1042', -500), 'Checks & payments to review');
+  assert.equal(f('CASHIERS CHECK 0012345678', -50000), 'Checks & payments to review');
+  assert.equal(f("CASHIER'S CHECK PURCHASE", -25000), 'Checks & payments to review');
+  assert.equal(f('MONEY ORDER', -300), 'Checks & payments to review');
+  assert.equal(f('OFFICIAL CHECK FEE', -10), 'Bank fees');
+  assert.equal(f('CHECK ORDER', -35), 'Bank fees');
+  assert.equal(f('CHECK PRINTING CHARGE', -42), 'Bank fees');
+  assert.equal(f('RETURNED CHECK 4411', -750), 'Uncategorized');
+  // A deposit that doesn't say who paid isn't known to be a sale: it waits to be sorted.
+  assert.equal(f('MOBILE CHECK DEPOSIT', 2500), 'Uncategorized');
+  assert.equal(f('DEPOSIT', 1200), 'Uncategorized');
+  assert.equal(f('AMAZON REFUND', 40), 'Uncategorized', 'a refund offsets what it refunds');
+  assert.equal(f('CUSTOMER DEPOSIT INV 1042', 900), 'Sales');
+  assert.equal(f('INTEREST PAID', 3.12), 'Other income');
+  // No section heading: the wording decides the sign.
+  const { rows } = parsePDFLines(['08/01 MONEY ORDER 300.00', '08/02 RETURNED CHECK 4411 750.00', '08/03 DEPOSITED ITEM RETURNED 750.00',
+    '08/04 RETURNED ITEM FEE 12.00', '08/05 MOBILE CHECK DEPOSIT 2,500.00']);
+  assert.deepEqual(rows.map(r => r.amount), [-300, -750, -750, -12, 2500]);
+});
+
+test('Bank-wording card lines name no one, so they wait to be sorted', () => {
+  const names = BUSINESS_CATEGORIES.map(([n]) => n);
+  assert.notEqual(categorizeFor('DBCRD PMT AP, AUT 103025 VISA DDA PUR AP', -32.4, names, 'Checking'), 'Supplies');
+  assert.notEqual(categorizeFor('DBCRD PUR AP, AUT 120525 VISA DDA PUR AP', -18.9, names, 'Checking'), 'Supplies');
+});
+
+test('a statement\'s period and account number are read from its text', async () => {
+  const { statementInfo } = await import('../lib/parse.js');
+  const cases = [
+    [['BUSINESS CHECKING', 'Statement Period: 01/01/2025 - 01/31/2025', 'Account Number: XXXXXX4821'], { from: '2025-01-01', to: '2025-01-31', last4: '4821' }],
+    [['For the period January 1, 2025 through January 31, 2025', 'Primary Account: 0000 1234 5678 9012'], { from: '2025-01-01', to: '2025-01-31', last4: '9012' }],
+    [['Account ending in 7733', 'Beginning balance on 3/1/2025 $5,000.00', 'Ending balance on 3/31/2025 $6,210.55'], { from: '2025-03-01', to: '2025-03-31', last4: '7733' }],
+    [['Statement Dates 4/02/25 thru 5/01/25', 'Acct # ****5512'], { from: '2025-04-02', to: '2025-05-01', last4: '5512' }],
+    [['DEPOSITS AND OTHER CREDITS', '08/01 DEPOSIT 500.00'], { from: null, to: null, last4: null }],
+  ];
+  for (const [lines, want] of cases) assert.deepEqual(statementInfo(lines), want, lines[0]);
 });

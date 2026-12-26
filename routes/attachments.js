@@ -5,6 +5,7 @@ import multer from 'multer';
 import crypto from 'node:crypto';
 import { aiEnabled, canRead, readDocument } from '../lib/ai.js';
 import { readTable } from '../lib/table.js';
+import { can } from '../lib/access.js';
 
 const MAX = 15 * 1024 * 1024;
 const INLINE = ['image/jpeg', 'image/png', 'image/gif', 'image/webp', 'application/pdf'];
@@ -77,7 +78,8 @@ export function attachmentsRoutes(pool, ledger) {
   r.get(`${B}/attachments`, async (req, res) => {
     const params = [req.book.id];
     // Statement files kept for the accountant's package aren't listed with receipts.
-    let where = req.query.statements === '1' ? 'a.book_id = $1 AND a.statement_account IS NOT NULL' : 'a.book_id = $1 AND a.statement_account IS NULL';
+    // Owners' personal tax papers are kept apart, on the CPA review tab.
+    let where = (req.query.statements === '1' ? 'a.book_id = $1 AND a.statement_account IS NOT NULL' : 'a.book_id = $1 AND a.statement_account IS NULL') + ' AND a.owner_doc IS NULL';
     if (req.query.transaction_id) { params.push(String(req.query.transaction_id)); where += ` AND a.transaction_id = $${params.length}`; }
     if (KINDS.includes(req.query.kind)) { params.push(req.query.kind); where += ` AND a.kind = $${params.length}`; }
     if (req.query.unlinked === '1') where += ' AND a.transaction_id IS NULL';
@@ -136,8 +138,8 @@ export function attachmentsRoutes(pool, ledger) {
   });
 
   r.get(`${B}/attachments/:id/file`, async (req, res) => {
-    const { rows: [a] } = await pool.query('SELECT filename, mime, data FROM attachments WHERE id = $1 AND book_id = $2', [Number(req.params.id) || 0, req.book.id]);
-    if (!a) return res.status(404).send('Not found');
+    const { rows: [a] } = await pool.query('SELECT filename, mime, data, owner_doc FROM attachments WHERE id = $1 AND book_id = $2', [Number(req.params.id) || 0, req.book.id]);
+    if (!a || (a.owner_doc && !can(req.role, 'settings'))) return res.status(404).send('Not found');
     const inline = INLINE.includes(a.mime) && req.query.download !== '1';
     res.set({
       'Content-Type': INLINE.includes(a.mime) ? a.mime : 'application/octet-stream',
@@ -191,7 +193,7 @@ export function attachmentsRoutes(pool, ledger) {
   });
 
   r.delete(`${B}/attachments/:id`, async (req, res) => {
-    await pool.query('DELETE FROM attachments WHERE id = $1 AND book_id = $2', [Number(req.params.id) || 0, req.book.id]);
+    await pool.query(`DELETE FROM attachments WHERE id = $1 AND book_id = $2 AND (owner_doc IS NULL OR $3)`, [Number(req.params.id) || 0, req.book.id, can(req.role, 'settings')]);
     res.json({ ok: true });
   });
 

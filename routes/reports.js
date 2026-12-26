@@ -27,6 +27,8 @@ function periodsBetween(from, to, by) {
   return out;
 }
 
+const BUCKETS = ['Uncategorized', 'Large items to sort', 'Checks & payments to review'];
+
 export function reportsRoutes(pool, loadBook) {
   const r = Router();
 
@@ -41,12 +43,14 @@ export function reportsRoutes(pool, loadBook) {
     }
     const { rows: cats } = await pool.query('SELECT name, kind, tax_line, sort FROM categories WHERE book_id = $1 ORDER BY sort, name', [bookId]);
     const { rows } = await pool.query(
-      `SELECT date::text AS date, category, SUM(amount)::float AS total, COUNT(*)::int AS n FROM transactions
-       WHERE book_id = $1 AND date BETWEEN $2 AND $3 AND NOT voided GROUP BY date, category`, [bookId, from, to]);
+      `SELECT date::text AS date, category, amount > 0 AS inflow, SUM(amount)::float AS total, COUNT(*)::int AS n FROM transactions
+       WHERE book_id = $1 AND date BETWEEN $2 AND $3 AND NOT voided GROUP BY date, category, amount > 0`, [bookId, from, to]);
     const periods = periodsBetween(from, to, by);
     const kindOf = Object.fromEntries(cats.map(c => [c.name, c.kind]));
     const acc = {};
     for (const x of rows) {
+      // Money in still waiting to be sorted is income to sort, not a negative expense.
+      if (x.inflow && BUCKETS.includes(x.category)) { x.category = `${x.category} (money in)`; kindOf[x.category] = 'income'; }
       const kind = kindOf[x.category] || 'spend';
       if (kind === 'transfer') continue;
       const p = periodKey(x.date, by);
@@ -109,7 +113,8 @@ export function reportsRoutes(pool, loadBook) {
     const rep = await pnl(bookId, `${year}-01-01`, `${year}-12-31`, 'total');
     const lines = {};
     for (const c of [...rep.income, ...rep.expenses]) {
-      const key = c.tax_line || (c.kind === 'income' ? 'Line 6: Other income' : 'Not assigned to a tax line');
+      const key = / \(money in\)$/.test(c.name) ? 'Not sorted yet: money in (counted as income until sorted)'
+        : c.tax_line || (c.kind === 'income' ? 'Line 6: Other income' : 'Not assigned to a tax line');
       lines[key] ??= { line: key, kind: c.kind, amount: 0, deductible: 0, categories: [] };
       const deductible = /meals/i.test(key) ? c.total * 0.5 : c.total;
       lines[key].amount = Math.round((lines[key].amount + c.total) * 100) / 100;

@@ -135,7 +135,7 @@ Old Excel files (.xls) can't be read: open them in Excel and save as .xlsx or CS
 |---|---|
 | CSV / TSV / Excel (.xlsx) | Columns are detected automatically: date, description, and either one amount column or separate debit/credit columns. Extra lines at the top are skipped. |
 | OFX, QFX, QBO | The "Quicken" / "QuickBooks" download most banks offer. Most reliable format. |
-| PDF | With Claude on, Claude reads the statement itself. Without it, Ledger reads the PDF text, which works when each transaction is on its own line. |
+| PDF | With Claude on, Claude reads the statement itself. Without it, Ledger reads the PDF text, which works when each transaction is on its own line. Money in or out comes from the statement's sections ("Deposits and Other Credits", "Withdrawals and Other Debits") or, outside them, the wording (DEPOSIT, REF and CREDIT are money in). |
 
 You see a preview of each file before anything is saved. Card statements often show purchases as positive numbers; Ledger guesses when to flip the signs and you can change it per file. Importing the same statement twice, or overlapping statements, is safe: duplicates are skipped.
 
@@ -143,7 +143,7 @@ You see a preview of each file before anything is saved. Card statements often s
 
 You shouldn't have to sort every line. On each upload Ledger files what it can and puts only the rest in **To review** at the top of the Overview.
 
-1. **Your choices win.** Change a transaction's category and Ledger remembers that merchant or person: everything else from them moves too, now and on every future upload. "Just this one" in the message takes that back.
+1. **Your choices are suggested, never forced.** Change a transaction's category and only that one changes. Ledger remembers the merchant or person and fills in the same category on their other lines, now and on future uploads, under **Suggested from your choices** in To review; nothing moves until you click Save (or Save all). Lines with only bank wording ("DEBIT", "DEPOSIT") teach nothing. Rules you type in the Rules panel, contractors' kinds of work and the Square rule still file by themselves. History can undo everything from the last 1, 3, 5 or 15 minutes, hour or day.
 2. **Checks, Zelle and payment apps** (business books): a check the bank paid, or money sent by Zelle, Cash App, Venmo or PayPal, goes to **Checks & payments to review**. It counts as an expense and is on the 1099/W-9 list. Type who a check was made out to and it goes into the check register; a check for the same amount as an earlier one (rent, say) suggests that payee. Money coming in by Zelle or an app is filed as Sales.
 3. **Large items** (money going out over $5,000) go to **Large items to sort**, counted as expenses until sorted, with Ledger's guess one click away ("Yes, Supplies"). Card payments, transfers, checks and Zelle keep their own buckets, and a payee you've already taught Ledger files itself even when it's large. Tell your CPA about equipment, vehicles and property: those are usually depreciated.
 4. **Credit card payments** get their own bucket. They aren't expenses (the purchases on the card statement are), so nothing is counted twice. A payment that shows on both the bank and the card statement is matched and needs no review; one with no card statement is flagged so you know to upload it.

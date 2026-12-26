@@ -35,6 +35,17 @@ function client() {
     if (set) cookie = set.split(';')[0];
     const buf = Buffer.from(await res.arrayBuffer());
     let data; try { data = JSON.parse(buf.toString()); } catch { data = buf.toString(); }
+    // A long job answers 202 at once; wait for its result, as the page does.
+    if (res.status === 202 && data?.job === 'running') {
+      const m = path.match(/^(\/api\/b\/[^/]+)(\/[^?]*)/);
+      for (let i = 0; i < 600; i++) {
+        await new Promise(r => setTimeout(r, 50));
+        const s = await (await fetch(`${base}${m[1]}/job?path=${encodeURIComponent(m[2])}`, { headers: { cookie } })).json();
+        if (s.job === 'done') return { status: s.status, data: s.body, headers: res.headers, buf, job: true };
+        if (s.job === 'gone') return { status: 500, data: { error: 'job gone' }, headers: res.headers, buf };
+      }
+      throw new Error('job never finished: ' + path);
+    }
     return { status: res.status, data, headers: res.headers, buf };
   };
 }
@@ -88,6 +99,7 @@ test('reports', { skip }, async () => {
   assert.ok(pnl.totals.expenses.total > 0);
   assert.equal(pnl.totals.net.total, Math.round((pnl.totals.income.total - pnl.totals.expenses.total) * 100) / 100);
   assert.ok(!pnl.expenses.some(c => c.name === 'Transfers'), 'transfers excluded');
+  assert.ok(pnl.expenses.every(c => c.total >= 0 || !/Uncategorized|to review|to sort/.test(c.name)), 'money in waiting to be sorted is never a negative expense');
   const csv = await a(`/api/b/${S.book}/reports/pnl?from=2000-01-01&to=2100-12-31&by=quarter&format=csv`);
   assert.match(csv.data, /Net profit/);
   const tax = (await a(`/api/b/${S.book}/reports/tax?year=2026`)).data;
@@ -438,6 +450,12 @@ test('1099s and the year-end package', { skip }, async () => {
   assert.equal(r.vendors.find(v => /handy/.test(v.key)).needs, false);
   assert.ok(!r.vendors.some(v => /staples/.test(v.key)), 'supplies are not on the list');
   assert.deepEqual(r.unnamedChecks, { count: 1, total: 2200 });
+  // Money passed on, filed in your own Transfer category, never needs a 1099, even by Zelle
+  await a(`${B}/categories`, { json: { name: 'Pass-through funds', kind: 'transfer' } });
+  const pt = new FormData(); pt.append('files', new Blob(['Date,Description,Amount\n2026-04-05,ZELLE TO 6175550100 KAY,-50000\n']), 'operating checking.csv');
+  const pp = (await a(`${B}/preview`, { form: pt })).data.files; pp[0].rows[0].category = 'Pass-through funds';
+  await a(`${B}/import`, { json: { files: pp } });
+  assert.ok(!(await a(`${B}/reports/1099?year=2026`)).data.vendors.some(v => /kay|6175550100/i.test(v.key + v.name)), 'pass-through is not on the 1099 list');
   assert.equal(r.missingW9, 2);
 
   // W-9 in for Joe, the law firm is marked not needed
@@ -445,6 +463,34 @@ test('1099s and the year-end package', { skip }, async () => {
   await a(`${B}/vendors`, { json: { key: r.vendors.find(v => /smith/.test(v.key)).key, status: 'exempt' } });
   r = (await a(`${B}/reports/1099?year=2026`)).data;
   assert.deepEqual([r.needCount, r.missingW9], [1, 0]);
+
+  // Claude's check: nothing saved yet, and it says plainly when Claude is off
+  const rv = (await a(`${B}/review?year=2026`)).data;
+  assert.equal(rv.review, null);
+  if (!rv.ai) assert.match((await a(`${B}/review`, { json: { year: 2026 } })).data.error, /ANTHROPIC_API_KEY/);
+  if (!rv.ai) assert.match((await a(`${B}/autopilot`, { method: 'POST' })).data.error, /ANTHROPIC_API_KEY/, 'Let Claude do it says plainly when Claude is off');
+  const fx = await a(`${B}/repair`, { method: 'POST' });
+  assert.equal(fx.status, 200); assert.equal(fx.job, true, 'Fix my books runs in the background');
+  assert.ok(fx.data._change || fx.data.reread !== undefined, 'and its answer comes back whole');
+  assert.equal((await a(`${B}/data`)).data.jobs.length, 0, 'no job left running');
+  assert.equal((await a(`${B}/data`)).data.aiProblem, null);
+
+  // The printable 1099s: address and only the last 4 of the tax ID are kept
+  assert.equal((await a(`${B}/vendors`, { json: { key: 'joe electric', address: '12 Main St\nBoston, MA 02101', tin: '123-45-6789', tin_kind: 'ssn' } })).status, 200);
+  assert.equal((await a(`${B}/vendors`, { json: { key: 'joe electric', tin: '12' } })).status, 400);
+  const joe2 = (await a(`${B}/reports/1099?year=2026`)).data.vendors.find(v => v.key === 'joe electric');
+  assert.deepEqual([joe2.address, joe2.tin4, joe2.tinKind], ['12 Main St\nBoston, MA 02101', '6789', 'ssn']);
+  const page = await a(`${B}/reports/1099/forms?year=2026`);
+  assert.equal(page.status, 200);
+  assert.match(page.headers.get('content-type'), /html/);
+  assert.match(page.data, /Form 1099-NEC/);
+  assert.match(page.data, /Joe Electric/i);
+  assert.match(page.data, /\*\*\*-\*\*-6789/);
+  assert.match(page.data, /\$ 2,400\.00/);
+  assert.match(page.data, /Monday, February 1, 2027/);
+  assert.ok(!/123-?45/.test(page.data), 'the full tax ID is never shown or kept');
+  assert.match(page.data, /EIN \(CPA review tab/, 'the missing payer EIN is flagged');
+  assert.ok(!/Joe Electric/i.test((await a(`${B}/reports/1099/forms?year=2026&key=nobody`)).data.split('class="forms"')[1]), 'one person only');
   assert.equal(r.vendors.find(v => v.key === 'joe electric').w9, true);
 
   // Keying in the check moves it onto a payee
@@ -457,7 +503,7 @@ test('1099s and the year-end package', { skip }, async () => {
   const item = k => ready.items.find(i => i.key === k);
   assert.equal(item('uncategorized').ok, true);
   assert.equal(item('1099').ok, false, 'Handy Andy has no W-9');
-  assert.match(item('statements').title, /missing/);
+  assert.match(item('statements').title, /^Missing: Jun–Nov 2026/);
   assert.equal(ready.ready, false);
 
   const pkg = await a(`${B}/reports/year-end?year=2026&format=xlsx`);
@@ -465,7 +511,7 @@ test('1099s and the year-end package', { skip }, async () => {
   const { default: ExcelJS } = await import('exceljs');
   const wb = new ExcelJS.Workbook(); await wb.xlsx.load(pkg.buf);
   assert.deepEqual(wb.worksheets.map(w => w.name), ['Summary', 'Profit & loss', 'Schedule C', 'Transactions', 'Uncategorized', 'Write-offs to check', 'Checks', 'Invoices', '1099s', 'Receipts']);
-  assert.equal(wb.getWorksheet('Transactions').actualRowCount, 9);
+  assert.equal(wb.getWorksheet('Transactions').actualRowCount, 10);
   assert.match(String(wb.getWorksheet('1099s').getRow(2).getCell(1).value), /Joe Electric|Handy Andy/i);
 
   // Changes need the app's request header, like every other change
@@ -498,16 +544,25 @@ test('smart sorting: checks and card payments go to review buckets, and it learn
   assert.ok(!pnl.expenses.some(c => c.name === 'Credit card payments'));
   assert.equal(pnl.totals.expenses.total, 1800 + 1800 + 250 + 99 + 45 + 40);
 
-  // Filing one Zorblax line files the other and future ones
+  // Filing one Zorblax line files only that one; the other and future ones get it suggested
   const z = tx.find(t => t.description === 'ZORBLAX WIDGETS 0042');
+  const before77 = cat('ZORBLAX WIDGETS 0077');
   const p = (await a(`${B}/transactions/${z.id}`, { method: 'PATCH', json: { category: 'Supplies' } })).data;
   assert.equal(p.learned[0].pattern, 'zorblax widgets');
-  assert.equal(p.changed, 1);
+  assert.equal(p.changed, 0, 'nothing else moves');
+  assert.equal(p.suggested, 1);
   tx = (await a(`${B}/data`)).data.transactions;
-  assert.equal(cat('ZORBLAX WIDGETS 0077'), 'Supplies');
+  assert.equal(cat('ZORBLAX WIDGETS 0042'), 'Supplies');
+  assert.equal(cat('ZORBLAX WIDGETS 0077'), before77, 'the other one waits for a click');
+  assert.equal(tx.find(t => t.description === 'ZORBLAX WIDGETS 0077').guess, 'Supplies', 'with Supplies filled in');
   await upload('business checking.csv', 'Date,Description,Amount\n2026-05-01,ZORBLAX WIDGETS 0102,-60\n');
   tx = (await a(`${B}/data`)).data.transactions;
-  assert.equal(cat('ZORBLAX WIDGETS 0102'), 'Supplies', 'next month sorts itself');
+  assert.equal(tx.find(t => t.description === 'ZORBLAX WIDGETS 0102').guess, 'Supplies', 'next month comes pre-filled');
+  // Saving the suggestion files it
+  const z77 = tx.find(t => t.description === 'ZORBLAX WIDGETS 0077');
+  await a(`${B}/transactions/bulk`, { json: { ids: [z77.id], category: 'Supplies' } });
+  tx = (await a(`${B}/data`)).data.transactions;
+  assert.equal(cat('ZORBLAX WIDGETS 0077'), 'Supplies');
 
   // "Just this one" files without learning; checks never become rules
   const plumb = tx.find(t => t.description === 'BLUE SKY PLUMBING');
@@ -557,9 +612,10 @@ test('checks, Zelle and Cash App payments are expenses and land on the 1099 list
   const j = tx.find(t => t.description.startsWith('ZELLE TO JOHN SMITH 8812'));
   const p = (await a(`${B}/transactions/${j.id}`, { method: 'PATCH', json: { category: 'Contract labor' } })).data;
   assert.equal(p.learned[0].pattern, 'john smith');
-  assert.equal(p.changed, 1);
+  assert.equal(p.changed, 0);
+  assert.equal(p.suggested, 1, 'his other payment has it filled in, waiting for a click');
   r = (await a(`${B}/reports/1099?year=2026`)).data;
-  assert.deepEqual(r.vendors.find(v => v.key === 'john smith').categories, ['Contract labor']);
+  assert.ok(r.vendors.find(v => v.key === 'john smith').categories.includes('Contract labor'), 'his other payment waits for a click');
 });
 
 test('money out over $5,000 waits in Large items to sort, with a guess', { skip }, async () => {
@@ -592,12 +648,13 @@ test('money out over $5,000 waits in Large items to sort, with a guess', { skip 
   const ready = (await a(`${B}/reports/year-end?year=2026`)).data;
   assert.match(ready.items.find(i => i.key === 'uncategorized').title, /3 transactions still need sorting/);
 
-  // Sorting the machinery as Repairs teaches Ledger; the next big one from them files itself
+  // Sorting the machinery as Repairs teaches Ledger; the next big one from them comes with Repairs filled in
   const m = get('ACME MACHINERY');
   await a(`${B}/transactions/${m.id}`, { method: 'PATCH', json: { category: 'Repairs & maintenance' } });
   await upload('Date,Description,Amount\n2026-07-03,ACME MACHINERY,-12000\n');
   tx = (await a(`${B}/data`)).data.transactions;
-  assert.equal(tx.find(t => t.date === '2026-07-03').category, 'Repairs & maintenance');
+  const next = tx.find(t => t.date === '2026-07-03');
+  assert.deepEqual([next.category, next.guess], ['Large items to sort', 'Repairs & maintenance']);
 });
 
 test('a whole year: write-off hints, the write-off report and one Excel sheet per month', { skip }, async () => {
@@ -706,6 +763,34 @@ test('the CPA package, W-9s, statements, and closing the year', { skip }, async 
   const after = (await a(`${B}/reports/1099?year=2025`)).data.vendors.find(v => v.key === john.key);
   assert.ok(after.w9 && after.w9file, 'W-9 is on file');
 
+  // The business profile for the CPA: saved, checked on the year-end list, and in the package.
+  let ye = (await a(`${B}/reports/year-end?year=2025`)).data;
+  assert.equal(ye.items.find(i => i.key === 'profile').ok, false, 'no EIN or owners yet');
+  const saved = (await a(B, { method: 'PATCH', json: { name: 'Close Co', profile: { ein: '123456789', entity: 'partnership', activity: 'Medical billing',
+    method: 'cash', owners: [{ name: 'Pat Owner', pct: 60 }, { name: 'Sam Partner', pct: 40, title: 'Partner' }], notes: 'Sold the building in October.', ssn: '000-00-0000' } } })).data;
+  assert.equal(saved.profile.ein, '12-3456789');
+  assert.equal(saved.profile.ssn, undefined, 'no Social Security numbers are kept');
+  assert.equal((await a(B)).data.book.profile.owners.length, 2);
+  ye = (await a(`${B}/reports/year-end?year=2025`)).data;
+  assert.equal(ye.items.find(i => i.key === 'profile').ok, true);
+  await a(B, { method: 'PATCH', json: { name: 'Close Co', profile: { notes: 'Sold the building in October. Partners paid out.' } } });
+  assert.equal((await a(B)).data.book.profile.ein, '12-3456789', 'saving notes keeps the rest of the profile');
+
+  // Each owner's personal return (1040): a checklist, documents, and what the business paid them.
+  let ot = (await a(`${B}/owners/tax?year=2025`)).data;
+  assert.deepEqual(ot.owners.map(o => o.name), ['Pat Owner', 'Sam Partner']);
+  assert.equal(ot.owners[0].fromBooks.share, Math.round(ot.netProfit * 0.6 * 100) / 100);
+  const put = await a(`${B}/owners/tax`, { method: 'PUT', json: { year: '2025', owner: 'Pat Owner',
+    data: { filing: 'mfj', dependents: 2, items: { w2: { status: 'have' }, mortgage: { status: 'na' }, estfed: { status: 'have', amount: '$8,000' }, bogus: { status: 'have' } } } } });
+  assert.equal(put.data.progress.done, 3);
+  assert.equal(put.data.data.items.bogus, undefined);
+  assert.equal((await a(`${B}/owners/tax`, { method: 'PUT', json: { year: '2025', owner: 'Nobody', data: {} } })).status, 400);
+  const df = new FormData(); df.append('owner', 'Pat Owner'); df.append('year', '2025'); df.append('type', 'w2'); df.append('files', new Blob(['%PDF-1.4 w2']), 'W-2 Acme.pdf');
+  assert.equal((await a(`${B}/owners/docs`, { form: df })).status, 200);
+  ot = (await a(`${B}/owners/tax?year=2025`)).data;
+  assert.equal(ot.owners[0].docs[0].filename, 'W-2 Acme.pdf');
+  assert.ok(!(await a(`${B}/attachments`)).data.attachments.some(x => x.filename === 'W-2 Acme.pdf'), 'personal papers stay out of the receipts list');
+
   const zip = await a(`${B}/reports/year-end?year=2025&format=zip`);
   assert.equal(zip.status, 200);
   assert.match(zip.headers.get('content-type'), /zip/);
@@ -719,6 +804,15 @@ test('the CPA package, W-9s, statements, and closing the year', { skip }, async 
   const note = await zipText(zip.buf, 'Read me first.txt');
   assert.match(note, /NOT closed/, 'the cover note says the year is still open');
   assert.match(note, /Net profit/);
+  assert.match(note, /EIN:\s+12-3456789/);
+  assert.match(note, /Owner: Sam Partner:?\s+Partner · 40%/);
+  assert.match(note, /Partners paid out/);
+  assert.match(note, /OWNERS' PERSONAL RETURNS/);
+  assert.ok(zipNames(zip.buf).includes('Owners/Pat Owner/W-2 Acme.pdf'), zipNames(zip.buf).join(' | '));
+  const list1040 = await zipText(zip.buf, 'Owners/Pat Owner/1040 checklist 2025.txt');
+  assert.match(list1040, /Married filing jointly/);
+  assert.match(list1040, /\[HAVE IT\] W-2 wages\s+Files: W-2 Acme\.pdf/);
+  assert.match(list1040, /\[HAVE IT\] Federal estimated tax payments: \$8,000/);
   assert.match(await zipText(zip.buf, '1099s.csv'), /John Smith,1099-NEC,1 Nonemployee compensation,2500\.00/i);
 
   // Close 2025: no more changes to it, but notes and check clearing still work.
@@ -988,11 +1082,12 @@ test('Undo and History: any change can be put back, and redone', { skip }, async
   let d = (await c(`${B}/data`)).data;
   const hd = d.transactions.find(t => t.description === 'HOME DEPOT 1234');
   const before = Object.fromEntries(d.transactions.map(t => [t.id, t.category]));
-  // A category change that teaches a rule and moves the other Home Depot line too.
+  // A category change that teaches a rule; the other Home Depot line gets it suggested.
   const ch = await c(`${B}/transactions/${hd.id}`, { method: 'PATCH', json: { category: 'Repairs & maintenance' } });
   assert.equal(ch.data._change.label, 'Filed as Repairs & maintenance');
   d = (await c(`${B}/data`)).data;
-  assert.ok(d.transactions.filter(t => /HOME DEPOT/.test(t.description)).every(t => t.category === 'Repairs & maintenance'));
+  assert.equal(d.transactions.find(t => t.id === hd.id).category, 'Repairs & maintenance');
+  assert.equal(d.transactions.find(t => t.description === 'HOME DEPOT 5678').guess, 'Repairs & maintenance');
   assert.ok(d.rules.length >= 1);
   // Then deleting a transaction.
   const dep = d.transactions.find(t => t.description === 'CUSTOMER DEPOSIT');
@@ -1004,7 +1099,7 @@ test('Undo and History: any change can be put back, and redone', { skip }, async
   assert.equal(u1.status, 200, JSON.stringify(u1.data));
   d = (await c(`${B}/data`)).data;
   assert.ok(d.transactions.some(t => t.id === dep.id), 'the deposit is back');
-  // Undo the category change: both lines and the rule go back.
+  // Undo the category change: the line, the suggestion and the rule go back.
   const u2 = await c(`${B}/history/${h[1].id}/undo`, { method: 'POST' });
   assert.equal(u2.status, 200);
   d = (await c(`${B}/data`)).data;
@@ -1052,4 +1147,67 @@ test('Charitable donations: their own bucket, not a Schedule C expense, listed f
   assert.match(readme, /\$600\.00 in 2 gifts \(1 of \$250 or more/);
   assert.match(readme, /Habitat for Humanity: \$300\.00/);
   assert.match(readme, /Total: \$975\.00/);
+});
+
+test('Naming one Zelle payee changes only that payment; the others wait to be saved', { skip }, async () => {
+  const a = S.a;
+  await a('/api/books', { json: { name: 'Phone Pay Co' } });
+  const B = `/api/b/${(await a('/api/me')).data.books.find(b => b.name === 'Phone Pay Co').id}`;
+  const form = new FormData();
+  form.append('files', new Blob([['Date,Description,Amount', '2026-09-10,ZELLE TO 8325551234 CONF# AB12,-400', '2026-10-10,ZELLE TO 832-555-1234 CONF# CD34,-400',
+    '2026-09-12,ZELLE FROM 8325551234 CONF# GH78,90'].join('\n')]), 'checking.csv');
+  await a(`${B}/import`, { json: { files: (await a(`${B}/preview`, { form })).data.files } });
+  let tx = (await a(`${B}/data`)).data.transactions;
+  const by = s => tx.find(t => t.description.includes(s));
+  // The same person is recognised (for the pre-filled Pay to box) however the number is written.
+  assert.equal(by('AB12').who, 'zelle 8325551234');
+  assert.equal(by('CD34').who, 'zelle 8325551234');
+  assert.equal(by('GH78').who, undefined, 'money coming in is not a payment to someone');
+  const r = await a(`${B}/transactions/${by('AB12').id}`, { method: 'PATCH', json: { payee: 'Maria Garcia', category: 'Contract labor', learn: false } });
+  assert.equal(r.status, 200);
+  tx = (await a(`${B}/data`)).data.transactions;
+  assert.deepEqual([by('AB12').payee, by('AB12').category], ['Maria Garcia', 'Contract labor']);
+  assert.deepEqual([by('CD34').payee, by('CD34').category], ['', 'Checks & payments to review'], 'nothing else is saved without a click');
+});
+
+test('A debit-card line with only bank wording is not guessed', { skip }, async () => {
+  const a = S.a;
+  const B = `/api/b/${(await a('/api/me')).data.books.find(b => b.name === 'Phone Pay Co').id}`;
+  const form = new FormData();
+  form.append('files', new Blob([['Date,Description,Amount', '2026-12-05,"DBCRD PUR AP, AUT 120525 VISA DDA PUR AP",-31.40',
+    '2026-12-06,"DBCRD PUR AP, AUT 120625 VISA DDA PUR AP STARBUCKS 4411",-6.25'].join('\n')]), 'debit.csv');
+  await a(`${B}/import`, { json: { files: (await a(`${B}/preview`, { form })).data.files } });
+  const tx = (await a(`${B}/data`)).data.transactions;
+  assert.notEqual(tx.find(t => t.amount === -31.4).category, 'Supplies');
+  assert.equal(tx.find(t => t.amount === -6.25).category, 'Meals', 'a line that names a merchant is sorted by it');
+});
+
+test('A line with only bank wording teaches nothing', { skip }, async () => {
+  const a = S.a;
+  const B = `/api/b/${(await a('/api/me')).data.books.find(b => b.name === 'Phone Pay Co').id}`;
+  const form = new FormData();
+  form.append('files', new Blob([['Date,Description,Amount', '2026-08-20,DEBIT,-8000', '2026-08-21,DEBIT,-120', '2026-08-22,"DEBIT POS AP, AUT 082225 DDA PURCHASE AP",-15.74'].join('\n')]), 'aug.csv');
+  await a(`${B}/import`, { json: { files: (await a(`${B}/preview`, { form })).data.files } });
+  let tx = (await a(`${B}/data`)).data.transactions;
+  const r = (await a(`${B}/transactions/${tx.find(t => t.amount === -8000).id}`, { method: 'PATCH', json: { category: 'Sales' } })).data;
+  assert.deepEqual(r.learned, [], 'no rule from the word DEBIT');
+  tx = (await a(`${B}/data`)).data.transactions;
+  assert.ok(!tx.some(t => t.guess === 'Sales'), 'nothing else gets Sales suggested');
+});
+
+test('An incoming wire read as money out can be switched to money in', { skip }, async () => {
+  const a = S.a;
+  const B = `/api/b/${(await a('/api/me')).data.books.find(b => b.name === 'Phone Pay Co').id}`;
+  const form = new FormData();
+  form.append('files', new Blob([['Date,Description,Amount', '2025-10-10,"WIRE TRANSFER INCOMING, 1/MASSACHUSETTS IOLTA TRUST ACCOUNT",-1063370'].join('\n')]), 'oct.csv');
+  await a(`${B}/import`, { json: { files: (await a(`${B}/preview`, { form })).data.files } });
+  let t = (await a(`${B}/data`)).data.transactions.find(x => x.amount === -1063370);
+  assert.equal(t.category, 'Large items to sort');
+  const r = (await a(`${B}/transactions/${t.id}`, { method: 'PATCH', json: { flip: true } })).data;
+  assert.equal(r.amount, 1063370);
+  t = (await a(`${B}/data`)).data.transactions.find(x => x.id === t.id);
+  assert.equal(t.amount, 1063370);
+  assert.equal(t.category, 'Uncategorized', 'money in to sort, no longer a large item');
+  const h = (await a(`${B}/history`)).data;
+  assert.equal((h.changes || h)[0].label, 'Switched money in / money out');
 });

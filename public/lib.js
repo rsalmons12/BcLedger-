@@ -6,6 +6,11 @@ const money = new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD
 const money0 = new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD', maximumFractionDigits: 0 });
 export const fmt = n => money.format(n);
 export const fmt0 = n => money0.format(n);
+// An amount cell that says plainly which way the money went: "Money in +$400.00" in green,
+// "Money out −$400.00" otherwise.
+export const amtCell = n => n > 0
+  ? `<td class="num amt pos"><span class="dir in">Money in</span>+${fmt(n)}</td>`
+  : `<td class="num amt neg"><span class="dir out">Money out</span>−${fmt(Math.abs(n))}</td>`;
 export const MONTHS = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
 export const monthName = (k, s) => { const [y, m] = k.split('-'); return (s ? MONTHS[+m - 1].slice(0, 3) : MONTHS[+m - 1]) + ' ' + y; };
 export const niceDate = d => { if (!d) return ''; const [y, m, dd] = d.split('-'); return `${MONTHS[+m - 1].slice(0, 3)} ${+dd}, ${y}`; };
@@ -23,12 +28,31 @@ export async function api(url, opts = {}) {
   const init = { ...opts, headers: { 'X-Ledger': '1' } };
   if (opts.json !== undefined) { init.method = init.method || 'POST'; init.headers['Content-Type'] = 'application/json'; init.body = JSON.stringify(opts.json); }
   const res = await fetch(url, init);
-  const body = await res.json().catch(() => ({}));
+  let body = await res.json().catch(() => ({}));
+  // A long job (Claude) answers "running" at once; ask for its result until it's done.
+  if (res.status === 202 && body.job === 'running') return waitForJob(url, opts);
   if (res.status === 401 || body.mustChangePassword) { location.href = '/login'; throw new Error('Please sign in.'); }
   if (!res.ok) throw new Error(body.error || `Request failed (${res.status})`);
   // A change was recorded: the Undo button can take it back.
   if (body._change) dispatchEvent(new CustomEvent('ledger:change', { detail: body._change }));
   return body;
+}
+
+async function waitForJob(url, opts) {
+  const m = url.match(/^(.*\/api\/b\/[^/]+)(\/[^?]*)/);
+  const statusUrl = `${m[1]}/job?path=${encodeURIComponent(m[2])}`;
+  for (let missed = 0; ;) {
+    await new Promise(r => setTimeout(r, 3000));
+    let s;
+    try { const r = await fetch(statusUrl, { headers: { 'X-Ledger': '1' } }); if (r.status === 401) { location.href = '/login'; throw new Error('Please sign in.'); } s = await r.json(); missed = 0; }
+    catch (e) { if (++missed > 20) throw new Error('Lost touch with the server. Claude may still be working: reload the page in a minute to see what it did.'); continue; }
+    if (s.job === 'running') { dispatchEvent(new CustomEvent('ledger:job', { detail: { path: m[2], seconds: s.seconds } })); continue; }
+    if (s.job === 'gone') throw new Error('The server restarted while Claude was working. Reload the page to see what was done, then try again.');
+    const body = s.body || {};
+    if (s.status >= 400) throw new Error(body.error || `Request failed (${s.status})`);
+    if (body._change) dispatchEvent(new CustomEvent('ledger:change', { detail: body._change }));
+    return body;
+  }
 }
 
 let toastTimer;

@@ -50,9 +50,9 @@ export function checksRoutes(pool, ledger) {
     const names = cache.names ??= await ledger.categoryNames(bookId);
     let category = (b.category && resolveCategory(b.category, names)) || null, source = 'manual';
     const memo = String(b.memo ?? '').slice(0, 500);
-    if (!category) ({ category, source } = ledger.fileIt(payee, -amount, cache.rules ??= await ledger.orderedRules(bookId), names));
+    if (!category) ({ category, source } = ledger.fileIt(payee, -amount, cache.rules ??= await ledger.orderedRules(bookId), names, undefined, { apply: true }));
     // The payee alone says nothing ("City of Springfield")? The memo may ("permit").
-    if (category === 'Uncategorized' && memo) ({ category, source } = ledger.fileIt(`${payee} ${memo}`, -amount, cache.rules, names));
+    if (category === 'Uncategorized' && memo) ({ category, source } = ledger.fileIt(`${payee} ${memo}`, -amount, cache.rules, names, undefined, { apply: true }));
     return { check_no, payee, amount, date, category, source, memo, account: String(b.account || 'Checking').trim().slice(0, 80) || 'Checking' };
   }
   const describe = f => `Check #${f.check_no} · ${f.payee}`;

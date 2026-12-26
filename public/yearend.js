@@ -25,6 +25,8 @@ export async function updateTab() {
   try {
     const r = await api(B('/yearend'));
     const y = headline(r.years);
+    const cpaTab = $('#cpatab');
+    if (cpaTab) cpaTab.innerHTML = y && y.left && y.stage !== 'closed' ? `CPA review <span class="stagepill progress" title="Things waiting on you for ${y.year}">to do</span>` : 'CPA review';
     tab.innerHTML = y ? `Year-end <span class="stagepill ${y.stage}">${y.year} ${STAGES[y.stage].short.toLowerCase()}${y.stage === 'progress' || y.stage === 'almost' ? ` ${y.percent}%` : ''}</span>` : 'Year-end';
   } catch { tab.textContent = 'Year-end'; }
 }
