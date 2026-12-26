@@ -89,10 +89,10 @@ test('categorize', () => {
   assert.equal(merchantKey('PAYPAL *KJMSTUDIO'), 'kjmstudio');
 });
 
-test('DoorDash is Meals in business books', () => {
+test('DoorDash is Supplies in business books', () => {
   const names = BUSINESS_CATEGORIES.map(([n]) => n);
-  for (const d of ['DOORDASH*CHIPOTLE', 'DD *DOORDASH SUBWAY', 'POS DEBIT DOORDASH*THAI BASIL'])
-    assert.equal(categorizeFor(d, -24.5, names), 'Meals', d);
+  for (const d of ['DOORDASH*CHIPOTLE', 'DD *DOORDASH SUBWAY', 'DOORDASHDASHPASS', 'DOOR DASH 855-973-1040 CA', 'POS DEBIT DOORDASH*THAI BASIL'])
+    assert.equal(categorizeFor(d, -24.5, names), 'Supplies', d);
   // Personal books still call it dining.
   assert.equal(categorize('DOORDASH*CHIPOTLE', -24.5, []), 'Dining');
 });
