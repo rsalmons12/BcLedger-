@@ -377,7 +377,7 @@ function renderTable() {
   $('#tx tbody').innerHTML = shown.map(t => `<tr data-id="${esc(t.id)}">
     <td class="ck">${can('write') ? `<input type="checkbox" class="rowck" ${S.sel.has(t.id) ? 'checked' : ''} aria-label="Select">` : ''}</td>
     <td class="dt">${dfmt(t.date)}</td>
-    <td class="desc">${esc(t.description)}<span class="meta">${esc(t.account)}${can('write') ? `<button class="notebtn">${t.note ? 'edit note' : 'add note'}</button><button class="notebtn attach">${t.files ? '' : 'attach receipt'}</button>` : ''}${t.files ? `<button class="notebtn files">${plural(t.files, 'file')}</button>` : ''}</span>${t.note ? `<span class="note">${esc(t.note)}</span>` : ''}</td>
+    <td class="desc">${esc(t.description)}<span class="meta">${esc(t.account)}${can('write') ? `<button class="notebtn">${t.note ? 'edit note' : 'add note'}</button><button class="notebtn attach">${t.files ? '' : 'attach receipt'}</button><button class="notebtn flipdir" title="The statement was read the wrong way round">${t.amount > 0 ? 'make it money out' : 'make it money in'}</button>` : ''}${t.files ? `<button class="notebtn files">${plural(t.files, 'file')}</button>` : ''}</span>${t.note ? `<span class="note">${esc(t.note)}</span>` : ''}</td>
     <td class="cat">${can('write') ? `<select class="catsel${t.category === 'Uncategorized' ? ' unc' : ''}" aria-label="Category">${catOptions(t.category)}</select>` : `<span class="catro${t.category === 'Uncategorized' ? ' unc' : ''}">${esc(t.category)}</span>`}${SRC[t.source] ? `<span class="src">by ${SRC[t.source]}</span>` : ''}${months.badge(t)}</td>
     ${amtCell(t.amount)}</tr>`).join('')
     || `<tr><td colspan="5" class="hint" style="padding:20px 8px">Nothing matches. Try another period or clear the filters.</td></tr>`;
@@ -413,6 +413,15 @@ $('#tx').addEventListener('click', async e => {
   const tr = e.target.closest('tr[data-id]'), t = byId(tr.dataset.id);
   if (e.target.classList.contains('files')) return documents.showForTransaction(t, load);
   if (e.target.classList.contains('attach')) return documents.pickFor(t, load);
+  if (e.target.classList.contains('flipdir')) {
+    e.target.disabled = true;
+    try {
+      await api(B(`/transactions/${encodeURIComponent(t.id)}`), { method: 'PATCH', json: { flip: true } });
+      await load(); yearend.updateTab();
+      toast(`${fmt(Math.abs(t.amount))} is now money ${t.amount > 0 ? 'out' : 'in'}${t.amount > 0 ? '. Pick what it was for in To review' : ''}. History → Undo puts it back.`);
+    } catch (err) { toast(err.message); e.target.disabled = false; }
+    return;
+  }
   const td = tr.querySelector('.desc');
   td.querySelector('.note')?.remove();
   const inp = document.createElement('input');
