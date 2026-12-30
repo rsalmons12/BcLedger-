@@ -113,7 +113,7 @@ function renderClaude() {
   const job = (d.jobs || [])[0];
   if (job && !S.waitingJob) {
     const names = { '/autopilot': 'Let Claude do it', '/repair': 'Fix my books', '/yearend/finish': 'Have Claude finish', '/review': 'Claude’s check', '/ai/sort': 'Claude sorting' };
-    el.innerHTML = `<div class="panel claudebar"><h2>Claude is working…</h2><p><b>${esc(names[job.path] || 'A Claude job')}</b> started ${job.seconds < 90 ? 'just now' : `${Math.round(job.seconds / 60)} minutes ago`}. You can leave this page; the work keeps going. This updates by itself when it’s done.</p></div>`;
+    el.innerHTML = `<div class="panel claudebar"><h2>Claude is working…</h2><p><b>${esc(names[job.path] || 'A Claude job')}</b> started ${job.seconds < 90 ? 'just now' : `${Math.round(job.seconds / 60)} minutes ago`}${job.note ? ` · <b>${esc(job.note)}</b>` : ''}. You can leave this page; the work keeps going. This updates by itself when it’s done.</p></div>`;
     clearTimeout(S.jobPoll); S.jobPoll = setTimeout(() => load().catch(() => {}), 5000);
     return;
   }
@@ -131,7 +131,7 @@ function renderClaude() {
   }
   $('#autopilot')?.addEventListener('click', async e => {
     const b = e.target; b.disabled = true; b.textContent = 'Claude is working… (this can take several minutes; you can leave the page)';
-    const tick = ev => { if (ev.detail.path === '/autopilot') b.textContent = `Claude is working… ${Math.floor(ev.detail.seconds / 60)}:${String(ev.detail.seconds % 60).padStart(2, '0')} (you can leave the page)`; };
+    const tick = ev => { if (ev.detail.path === '/autopilot') b.textContent = `Claude is working… ${Math.floor(ev.detail.seconds / 60)}:${String(ev.detail.seconds % 60).padStart(2, '0')}${ev.detail.note ? ` · ${ev.detail.note}` : ''} (you can leave the page)`; };
     addEventListener('ledger:job', tick); S.waitingJob = true;
     try {
       const r = await api(B('/autopilot'), { method: 'POST' }).finally(() => { removeEventListener('ledger:job', tick); S.waitingJob = false; });
@@ -151,8 +151,10 @@ function renderSuspect() {
   suspect.render($('#suspect'), {
     transactions: S.data.transactions, imports: S.data.imports, canWrite: can('write'),
     fix: async () => {
+      const tick = ev => { if (ev.detail.path === '/repair') toast(`Fixing your books… ${Math.floor(ev.detail.seconds / 60)}:${String(ev.detail.seconds % 60).padStart(2, '0')}${ev.detail.note ? ` · ${ev.detail.note}` : ''}. You can leave the page.`); };
+      addEventListener('ledger:job', tick);
       try {
-        const r = await api(B('/repair'), { method: 'POST' });
+        const r = await api(B('/repair'), { method: 'POST' }).finally(() => removeEventListener('ledger:job', tick));
         S.only = null; await load(); yearend.updateTab();
         const parts = [r.reread && `read ${r.reread} statement${r.reread === 1 ? '' : 's'} again`, r.split && `split ${r.split} line${r.split === 1 ? '' : 's'} of checks run together`,
           r.junk && `removed ${r.junk} balance line${r.junk === 1 ? '' : 's'}`, r.dups && `removed ${r.dups} line${r.dups === 1 ? '' : 's'} imported twice`].filter(Boolean);

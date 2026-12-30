@@ -46,7 +46,7 @@ async function waitForJob(url, opts) {
     let s;
     try { const r = await fetch(statusUrl, { headers: { 'X-Ledger': '1' } }); if (r.status === 401) { location.href = '/login'; throw new Error('Please sign in.'); } s = await r.json(); missed = 0; }
     catch (e) { if (++missed > 20) throw new Error('Lost touch with the server. Claude may still be working: reload the page in a minute to see what it did.'); continue; }
-    if (s.job === 'running') { dispatchEvent(new CustomEvent('ledger:job', { detail: { path: m[2], seconds: s.seconds } })); continue; }
+    if (s.job === 'running') { dispatchEvent(new CustomEvent('ledger:job', { detail: { path: m[2], seconds: s.seconds, note: s.note || '' } })); continue; }
     if (s.job === 'gone') throw new Error('The server restarted while Claude was working. Reload the page to see what was done, then try again.');
     const body = s.body || {};
     if (s.status >= 400) throw new Error(body.error || `Request failed (${s.status})`);

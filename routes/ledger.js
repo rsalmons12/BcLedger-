@@ -7,7 +7,7 @@ import { tx } from '../lib/db.js';
 import { need } from '../lib/access.js';
 import { categorizeFor, merchantKey, namesSomeone, paymentKey, normalize, notOwnCheck, resolveCategory, LARGE, LARGE_CAT, accountFromFile, unclearAccount } from '../lib/categorize.js';
 import { parseCSVText, parseRows, parseOFX, parsePDFLines, xlsxToRows, pdfToLines, guessFlip, balanceCheck, statementInfo } from '../lib/parse.js';
-import { runningJobs, asJob } from '../lib/jobs.js';
+import { runningJobs, asJob, jobNote } from '../lib/jobs.js';
 import { aiEnabled, aiProblem, extractFromPDF, categorizeWithClaude, decideWriteOffs } from '../lib/ai.js';
 import { sendXLSX } from '../lib/table.js';
 import { writeOff } from '../lib/writeoff.js';
@@ -451,12 +451,27 @@ export function ledgerRoutes(pool, loadBook) {
     };
 
     // 1. Statements whose PDF was kept: read them again with today's reader.
+    // Claude reads up to 4 statements at once (one at a time took a minute or two each); the
+    // readings are then applied one by one, in order, exactly as before.
     const imports = await all('SELECT id, filename, account, stated FROM imports WHERE book_id = $1 ORDER BY id', [bookId]);
-    for (const imp of imports.filter(i => /\.pdf$/i.test(i.filename))) {
-      const [file] = await all('SELECT data FROM attachments WHERE book_id = $1 AND lower(statement_account) = lower($2) AND filename = $3 ORDER BY id DESC LIMIT 1', [bookId, imp.account, imp.filename]);
-      if (!file) { out.notReread++; continue; }
-      let parsed;
-      try { ({ parsed } = await readPDF(file.data, imp.filename)); } catch (e) { console.error(e); continue; }
+    const pdfs = imports.filter(i => /\.pdf$/i.test(i.filename));
+    const readings = new Map();
+    let next = 0, done = 0;
+    if (pdfs.length) jobNote(bookId, `Reading statement 1 of ${pdfs.length}`);
+    await Promise.all(Array.from({ length: Math.min(4, pdfs.length) }, async () => {
+      while (next < pdfs.length) {
+        const imp = pdfs[next++];
+        const [file] = await all('SELECT data FROM attachments WHERE book_id = $1 AND lower(statement_account) = lower($2) AND filename = $3 ORDER BY id DESC LIMIT 1', [bookId, imp.account, imp.filename]);
+        if (!file) readings.set(imp.id, 'no file');
+        else try { readings.set(imp.id, (await readPDF(file.data, imp.filename)).parsed); } catch (e) { console.error(e); }
+        jobNote(bookId, `Read ${++done} of ${pdfs.length} statements`);
+      }
+    }));
+    if (pdfs.length) jobNote(bookId, 'Checking the readings against each statement');
+    for (const imp of pdfs) {
+      const parsed = readings.get(imp.id);
+      if (parsed === 'no file') { out.notReread++; continue; }
+      if (!parsed) continue;
       let rows = (parsed.rows || []).filter(x => x.date && Number.isFinite(x.amount) && x.amount).map(x => ({ ...x, date: String(x.date).slice(0, 10) }));
       if (!rows.length) continue;
       const old = await all(FULL + ' AND import_id = $2', [bookId, imp.id]);
