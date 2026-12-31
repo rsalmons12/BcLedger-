@@ -119,8 +119,12 @@ function owed(el, tax) {
     const e = estimate({ year: tax.year, profit: tax.netProfit, share: o.share / 100, status: o.status, other: +o.other, wages: +o.wages, paid: +o.paid, stateRate: o.state / 100 });
     const pct = n => `${(n * 100).toFixed(n && n < 0.1 ? 1 : 0)}%`;
     const row = (label, v, cls = '', note = '') => `<tr class="${cls}"><th scope="row">${label}${note ? `<div class="sub">${note}</div>` : ''}</th><td class="num">${fmt(v)}</td></tr>`;
-    $('#owedout', el).innerHTML = tax.netProfit <= 0
-      ? `<p class="hint">No profit in ${esc(tax.year)} so far (net profit ${fmt(tax.netProfit)}), so no tax is owed on this business. A loss can lower the tax on your other income: ask your CPA.</p>`
+    const nothing = !tax.grossIncome && !tax.deductions;
+    $('#owedout', el).innerHTML = nothing
+      ? `<p class="warnline">Nothing dated ${esc(tax.year)} is counted in the tax summary yet, so there's no profit to work from. If your statements are for another year, pick it in <b>Tax year</b>. If ${esc(tax.year)}'s statements aren't uploaded yet, drop them in on the Overview.</p>`
+      : tax.netProfit <= 0
+      ? `<p class="hint">${esc(tax.year)}: income ${fmt(tax.grossIncome)}, deductions ${fmt(tax.deductions)}, so a ${tax.netProfit < 0 ? `loss of ${fmt(-tax.netProfit)}` : 'profit of $0'}. No tax is owed on this business. A loss can lower the tax on your other income: ask your CPA.
+          If that doesn't look right, money that came in may still be filed as a transfer or loan, or be waiting in To review: check the Schedule C lines above.</p>`
       : `<div class="kpis">
           <div class="kpi out"><div class="l">Estimated tax on this business</div><div class="v">${fmt(e.total).replace(/\.\d\d$/, '')}</div><div class="d">about ${pct(e.effective)} of your profit</div></div>
           <div class="kpi${e.owed ? ' out' : ''}"><div class="l">Still to pay</div><div class="v">${fmt(e.owed).replace(/\.\d\d$/, '')}</div><div class="d">after ${fmt(e.paid).replace(/\.\d\d$/, '')} already paid</div></div>
@@ -144,6 +148,7 @@ function owed(el, tax) {
     <p class="hint">A rough guide to how much to set aside for ${esc(tax.year)}, worked out from the net profit in the tax summary above. Not tax advice: your CPA has the final number.</p>
     ${tax.uncategorized ? `<p class="warnline">${tax.uncategorized} transaction${tax.uncategorized === 1 ? '' : 's'} still need a category. Large items still to sort count as expenses, which can make this estimate too low. <a href="#overview">Sort them</a></p>` : ''}
     <div class="owedform">
+      <label class="field">Tax year<select id="oyear">${$$('#tyear option', el).map(op => `<option${op.value === String(tax.year) ? ' selected' : ''}>${esc(op.value)}</option>`).join('')}</select></label>
       <label class="field">Filing status<select id="ostatus">${Object.entries(STATUSES).map(([k, v]) => `<option value="${k}"${k === o.status ? ' selected' : ''}>${v}</option>`).join('')}</select></label>
       ${num('oshare', 'Your share of the profit (%)', o.share, 'max="100"')}
       ${num('oother', 'Other income on your return ($)', o.other)}
@@ -155,6 +160,8 @@ function owed(el, tax) {
     <p class="hint">Counts a sole owner or partner paying tax on the profit personally. If the business is an S corporation or a C corporation, it's taxed differently: ask your CPA.
       Money filed as Transfer, such as a property sale, isn't counted; the gain on a sale is taxed separately.
       With partners, enter your share: each partner pays on their own share. These details are kept in this browser only.</p>`;
+  // Same as the Tax year box above the tax summary: switching here switches the whole section.
+  $('#oyear', el).addEventListener('change', e => { const t = $('#tyear', el); t.value = e.target.value; t.dispatchEvent(new Event('change')); });
   const map = { ostatus: 'status', oshare: 'share', oother: 'other', owages: 'wages', opaid: 'paid', ostate: 'state' };
   for (const [id, key] of Object.entries(map)) $('#' + id, el).addEventListener(id === 'ostatus' ? 'change' : 'input', e => {
     o[key] = id === 'ostatus' ? e.target.value : Math.max(0, Number(e.target.value) || 0);
