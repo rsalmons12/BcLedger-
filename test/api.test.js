@@ -510,7 +510,7 @@ test('1099s and the year-end package', { skip }, async () => {
   assert.equal(pkg.status, 200);
   const { default: ExcelJS } = await import('exceljs');
   const wb = new ExcelJS.Workbook(); await wb.xlsx.load(pkg.buf);
-  assert.deepEqual(wb.worksheets.map(w => w.name), ['Summary', 'Profit & loss', 'Schedule C', 'Transactions', 'Uncategorized', 'Write-offs to check', 'Checks', 'Invoices', '1099s', 'Receipts']);
+  assert.deepEqual(wb.worksheets.map(w => w.name), ['Summary', 'Profit & loss', 'Schedule C', 'Balance sheet', 'Trial balance', 'Transactions', 'Uncategorized', 'Write-offs to check', 'Checks', 'Invoices', '1099s', 'Receipts']);
   assert.equal(wb.getWorksheet('Transactions').actualRowCount, 10);
   assert.match(String(wb.getWorksheet('1099s').getRow(2).getCell(1).value), /Joe Electric|Handy Andy/i);
 
@@ -1210,4 +1210,45 @@ test('An incoming wire read as money out can be switched to money in', { skip },
   assert.equal(t.category, 'Uncategorized', 'money in to sort, no longer a large item');
   const h = (await a(`${B}/history`)).data;
   assert.equal((h.changes || h)[0].label, 'Switched money in / money out');
+});
+
+test('Balance sheet, trial balance and statements in one PDF', { skip }, async () => {
+  const c = client();
+  await c('/api/auth/login', { json: { email: 'a@example.com', password: 'correct horse battery' } });
+  const B = `/api/b/${(await c('/api/books', { json: { name: 'Balance Co', kind: 'business' } })).data.id}`;
+  // A checking statement that says it ends with $12,000, a card, a loan, a property purchase and a draw.
+  await c(`${B}/import`, { json: { files: [
+    { name: 'dec.pdf', account: 'Business Checking', stated: { begin: 5000, end: 12000 }, rows: [
+      { date: '2025-12-01', description: 'CUSTOMER PAYMENT ACME', amount: 20000 },
+      { date: '2025-12-02', description: 'LOAN FROM BANK', amount: 50000 },
+      { date: '2025-12-03', description: 'SJS TITLE CLOSING', amount: -60000 },
+      { date: '2025-12-04', description: 'OWNER DRAW', amount: -3000 }] },
+    { name: 'visa.csv', account: 'Visa Card', rows: [{ date: '2025-12-05', description: 'HOME DEPOT', amount: -400 }] }] } });
+  const tx = (await c(`${B}/data`)).data.transactions;
+  const id = d => tx.find(t => t.description.startsWith(d)).id;
+  for (const [d, category] of [['CUSTOMER', 'Sales'], ['LOAN', 'Loans received'], ['SJS', 'Property & equipment purchases'], ['OWNER', 'Owner draw'], ['HOME DEPOT', 'Supplies']])
+    await c(`${B}/transactions/${id(d)}`, { method: 'PATCH', json: { category } });
+  const b = (await c(`${B}/reports/balance?year=2025`)).data;
+  const line = (list, re) => list.find(x => re.test(x.name))?.amount;
+  assert.equal(line(b.assets, /^Cash: Business Checking/), 12000, 'cash is the statement\'s own ending balance');
+  assert.equal(line(b.assets, /^Property/), 60000);
+  assert.equal(line(b.liabilities, /^Loans owed/), 50000);
+  assert.equal(line(b.liabilities, /Visa Card/), 400);
+  assert.equal(b.netIncome, 19600);
+  assert.equal(line(b.equity, /^Owner draws/), -3000);
+  assert.equal(b.totalAssets, Math.round((b.totalLiabilities + b.totalEquity) * 100) / 100, 'it balances');
+  assert.equal(b.debits, b.credits, 'the trial balance balances');
+  assert.ok(b.tb.find(x => x.name === 'Sales' && x.credit === 20000));
+  const x = await c(`${B}/reports/balance?year=2025&format=xlsx&only=trial`);
+  assert.equal(x.status, 200); assert.match(x.headers.get('content-type'), /spreadsheetml/);
+  // Statements: none yet, then two kept PDFs come back as one.
+  assert.equal((await c(`${B}/reports/statements.pdf?year=2025`)).status, 404);
+  const sf = new FormData(); sf.append('account', 'Business Checking'); sf.append('year', '2025');
+  sf.append('files', new Blob([makePDF(['Statement one'])]), 'dec.pdf'); sf.append('files', new Blob([makePDF(['Statement two'])]), 'nov.pdf');
+  await c(`${B}/statements`, { form: sf });
+  assert.equal((await c(`${B}/reports/statements?year=2025`)).data.statements.length, 2);
+  const p = await c(`${B}/reports/statements.pdf?year=2025`);
+  assert.equal(p.status, 200); assert.match(p.headers.get('content-type'), /pdf/);
+  const { PDFDocument } = await import('pdf-lib');
+  assert.equal((await PDFDocument.load(p.buf)).getPageCount(), 2);
 });

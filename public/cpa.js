@@ -52,6 +52,7 @@ async function needs(box, opts) {
   const open = wo.check.filter(t => ['maybe', 'personal'].includes(t.wo.k));
   const edit = can('write');
   const count = todo.length + (open.length && !todo.some(i => /write-off/i.test(i.title)) ? 1 : 0);
+  setTimeout(() => filesPanel($('#cpafiles', box)), 0);
   box.innerHTML = `
     <div class="panel cpahead ${count ? 'todo' : 'done'}">
       <h2>${count ? `${count} thing${count === 1 ? '' : 's'} need${count === 1 ? 's' : ''} you before your CPA can file ${esc(year)}` : `Nothing is waiting on you for ${esc(year)}`}</h2>
@@ -60,8 +61,10 @@ async function needs(box, opts) {
         <a class="btn ${count ? 'ghost' : 'primary'}" href="${B(`/reports/year-end?year=${year}&format=zip`)}">Download the CPA package</a>
         <a class="btn ghost" href="${B(`/reports/year-end?year=${year}&format=xlsx`)}">Excel only</a>
       </div>
-      <p class="hint">The package has the business profile, your notes, the books in Excel, Schedule C totals, the 1099 list, receipts, statements and W-9s.${count ? ' You can send it now; what\'s still open is listed in it.' : ''}</p>
+      <p class="hint">The package (a ZIP) has the business profile, your notes, the books in Excel, Schedule C totals, the 1099 list, receipts, statements and W-9s.${count ? ' You can send it now; what\'s still open is listed in it.' : ''}
+        If your CPA's portal won't take a ZIP, use the separate files below.</p>
     </div>
+    <div class="panel" id="cpafiles"><p class="hint">Loading the files for your CPA…</p></div>
     <div class="panel" id="sec-needs">
       <div class="ph"><h2>Needs your decision</h2></div>
       ${todo.length || notes.length ? `<ul class="checklist">${[...todo, ...notes].map(i => `<li class="${i.info ? 'info' : 'todo'}">
@@ -345,4 +348,27 @@ async function checkPanel(box, opts) {
   $$('[data-mark]', box).forEach(b => b.onclick = async () => {
     try { await mark(Number(b.closest('li').dataset.i), b.dataset.mark); await checkPanel(box, opts); } catch (e) { toast(e.message); }
   });
+}
+
+// The year's reports and statements as separate files, for a CPA portal that won't take a ZIP.
+async function filesPanel(box) {
+  if (!box) return;
+  let b, st;
+  try { [b, st] = await Promise.all([api(B(`/reports/balance?year=${year}`)), api(B(`/reports/statements?year=${year}`))]); }
+  catch (e) { box.innerHTML = `<p class="hint">${esc(e.message)}</p>`; return; }
+  const y = esc(year), pdfs = st.statements.filter(s => /pdf/i.test(s.mime) || /\.pdf$/i.test(s.filename));
+  const item = (href, label, sub) => `<li><a class="btn ghost sm" href="${href}">Download</a> <b>${label}</b>${sub ? `<div class="sub">${sub}</div>` : ''}</li>`;
+  box.innerHTML = `<div class="ph"><h2>Files for your CPA, one at a time</h2></div>
+    <p class="hint">For ${y}. Download each one and upload it to your CPA's portal. All are from the books as they are now, so download them again after you fix anything.</p>
+    <ul class="cpafiles">
+      ${item(B(`/reports/pnl?from=${year}-01-01&to=${year}-12-31&by=month&format=xlsx`), 'Profit &amp; Loss statement (Excel)', 'Income and expenses, month by month.')}
+      ${item(B(`/reports/balance?year=${year}&format=xlsx&only=balance`), 'Balance Sheet (Excel)', `At Dec 31, ${y}: assets ${esc(fmt(b.totalAssets))}, liabilities ${esc(fmt(b.totalLiabilities))}, equity ${esc(fmt(b.totalEquity))}. Cash basis; property before depreciation.`)}
+      ${item(B(`/reports/balance?year=${year}&format=xlsx&only=trial`), 'Trial Balance (Excel)', `Every account's debit or credit at Dec 31. Debits ${esc(fmt(b.debits))} = credits ${esc(fmt(b.credits))}.`)}
+      ${pdfs.length ? item(B(`/reports/statements.pdf?year=${year}`), `All ${pdfs.length} bank and card statements in one PDF`, 'Supporting documents for the cash and card balances.') : ''}
+      ${item(B(`/reports/year-end?year=${year}&format=xlsx`), 'Everything in one Excel workbook', 'Summary, P&amp;L, Schedule C, balance sheet, trial balance, every transaction, checks, invoices, 1099s and receipts list.')}
+    </ul>
+    ${b.estimated.length ? `<p class="warnline">No statement balance in Ledger for ${esc(b.estimated.join(', '))}, so ${b.estimated.length === 1 ? 'its cash' : 'their cash'} on the balance sheet is only the sum of ${b.estimated.length === 1 ? 'its' : 'their'} transactions. Upload ${b.estimated.length === 1 ? 'that account\'s' : 'those accounts\''} statements for an exact figure.</p>` : ''}
+    ${st.statements.length ? `<details><summary>Each statement on its own (${st.statements.length})</summary><ul class="cpafiles">${st.statements.map(s => `<li><a href="${B(`/attachments/${s.id}/file`)}" target="_blank" rel="noopener">${esc(s.filename)}</a> <span class="sub">${esc(s.account)}${s.through ? ` · through ${esc(s.through)}` : ''}</span></li>`).join('')}</ul></details>`
+      : `<p class="hint">No statements for ${y} are kept in Ledger yet. Statements you upload from now on are kept; for older ones, drop the PDFs in again on the Overview.</p>`}
+    <p class="hint">Not in Ledger: your filed tax returns from earlier years and loan statements from your lender. Send those from your own copies.</p>`;
 }

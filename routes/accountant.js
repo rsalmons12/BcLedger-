@@ -1,6 +1,8 @@
 // For the accountant: 1099 tracking and the year-end package.
 import { Router } from 'express';
 import { tx } from '../lib/db.js';
+import { PDFDocument } from 'pdf-lib';
+import { balanceReport, balanceSheets } from '../lib/balance.js';
 import { merchantKey, payeeName, normalize, ZELLE, PAY_APP } from '../lib/categorize.js';
 import multer from 'multer';
 import { sendXLSX, buildXLSX } from '../lib/table.js';
@@ -529,6 +531,43 @@ export function accountantRoutes(pool, reports, ledger) {
     res.json({ ok: true });
   });
 
+  // Balance sheet and trial balance at Dec 31 (one Excel file, or JSON for the page).
+  r.get(`${B}/reports/balance`, async (req, res) => {
+    const year = yearOf(req.query.year), b = await balanceReport(pool, req.book.id, year);
+    if (req.query.format !== 'xlsx') return res.json(b);
+    const sheets = balanceSheets(b, req.book.legal_name || req.book.name);
+    const only = { balance: 0, trial: 1 }[req.query.only];
+    sendXLSX(res, `${req.book.name} ${only === 1 ? 'trial balance' : only === 0 ? 'balance sheet' : 'balance sheet and trial balance'} ${year}.xlsx`, only === undefined ? sheets : [sheets[only]]);
+  });
+
+  // The year's statements, for a CPA portal that won't take a ZIP: listed one by one, or all in one PDF.
+  const statementsFor = async (bookId, year) => all(`SELECT a.id, a.filename, a.statement_account AS account, a.mime, a.size,
+      COALESCE(i.period_to, (SELECT MAX(date) FROM transactions t WHERE t.import_id = i.id))::text AS through
+    FROM attachments a
+    LEFT JOIN LATERAL (SELECT * FROM imports i WHERE i.book_id = a.book_id AND lower(i.account) = lower(a.statement_account) AND i.filename = a.filename ORDER BY i.id DESC LIMIT 1) i ON true
+    WHERE a.book_id = $1 AND a.statement_account IS NOT NULL
+      AND COALESCE(EXTRACT(YEAR FROM COALESCE(i.period_to, (SELECT MAX(date) FROM transactions t WHERE t.import_id = i.id)))::int, a.statement_year) = $2
+    ORDER BY lower(a.statement_account), 6 NULLS LAST, a.filename`, [bookId, Number(year)]);
+  r.get(`${B}/reports/statements`, async (req, res) => res.json({ year: yearOf(req.query.year), statements: await statementsFor(req.book.id, yearOf(req.query.year)) }));
+  r.get(`${B}/reports/statements.pdf`, async (req, res) => {
+    const year = yearOf(req.query.year), list = (await statementsFor(req.book.id, year)).filter(s => /pdf/i.test(s.mime) || /\.pdf$/i.test(s.filename));
+    if (!list.length) return res.status(404).json({ error: `No PDF statements kept for ${year}.` });
+    const out = await PDFDocument.create();
+    const skipped = [];
+    for (const s of list) {
+      const [{ data }] = await all('SELECT data FROM attachments WHERE id = $1 AND book_id = $2', [s.id, req.book.id]);
+      try {
+        const src = await PDFDocument.load(data, { ignoreEncryption: true });
+        for (const p of await out.copyPages(src, src.getPageIndices())) out.addPage(p);
+      } catch { skipped.push(s.filename); }
+    }
+    const bytes = await out.save();
+    res.setHeader('Content-Type', 'application/pdf');
+    res.setHeader('Content-Disposition', `attachment; filename="${`${req.book.name} statements ${year}.pdf`.replace(/[^\w .-]+/g, '_')}"`);
+    if (skipped.length) res.setHeader('X-Skipped', String(skipped.length));
+    res.end(Buffer.from(bytes));
+  });
+
   r.get(`${B}/reports/year-end`, async (req, res) => {
     const year = yearOf(req.query.year);
     if (req.query.format === 'xlsx') {
@@ -823,6 +862,7 @@ export function accountantRoutes(pool, reports, ledger) {
           { a: 'Sheets in this file', _bold: true },
           ...[['Profit & loss', 'Income and expenses by month'], ['Schedule C', 'Totals by tax form line'], ['Transactions', `Every transaction in ${year}, with category and receipt`],
             ['Uncategorized', 'Transactions still to sort'], ['Write-offs to check', 'Write-off decisions (by Claude or the owner), items not deductible, and any still undecided'], ['Checks', 'Check register, including checks not yet cashed'], ['Invoices', 'Invoices and what was paid by Dec 31'],
+            ['Balance sheet', 'Assets, liabilities and equity at Dec 31 (cash basis)'], ['Trial balance', 'Every account\'s debit or credit balance at Dec 31'],
             ['1099s', 'Payees who may need a 1099-NEC or 1099-MISC'], ['Receipts', 'Receipt and document files']].map(([a, d]) => ({ a, b: d })),
         ] },
       { name: 'Profit & loss', columns: [{ header: `${b.name}: ${year}`, key: 'label', width: 30 }, ...months.map(k => ({ header: MON[+k.slice(5) - 1], key: k, money: true, width: 12 })), { header: 'Total', key: 'total', money: true }],
@@ -850,6 +890,7 @@ export function accountantRoutes(pool, reports, ledger) {
       { name: 'Receipts', rows: files, columns: [['File', 'filename', 34], ['Type', 'kind', 10], ['Uploaded', 'uploaded', 13], ['Transaction date', 'tx_date', 15], ['Transaction', 'tx', 40], ['Amount', 'tx_amount', 14]]
         .map(([header, key, width]) => ({ header, key, width, money: key === 'tx_amount', date: key === 'uploaded' || key === 'tx_date' })) },
     ];
+    try { sheets.splice(3, 0, ...balanceSheets(await balanceReport(pool, bookId, year), b.legal_name || b.name)); } catch (e) { console.error('balance sheet', e); }
     return { sheets, ready, tax, v, toCheck };
   }
 
