@@ -1,7 +1,7 @@
 // CPA review: one place for everything the CPA needs from the owner. What's waiting on a
 // decision (sorting, write-offs, 1099s, statements), the business profile (EIN, type of
 // business, owners), notes and questions for the CPA, and the package that holds it all.
-import { $, $$, esc, fmt, api, B, can, toast } from './lib.js';
+import { $, $$, esc, fmt, api, B, can, toast, dialog, closeDialog, catOptions } from './lib.js';
 import { headline } from './yearend.js';
 
 const ENTITIES = {
@@ -260,7 +260,7 @@ const KIND = { wrong_category: 'Wrong category?', risk: 'Audit risk', duplicate:
 async function checkPanel(box, opts) {
   let r;
   try { r = await api(B(`/review?year=${year}`)); } catch (e) { box.innerHTML = `<p class="hint">${esc(e.message)}</p>`; return; }
-  const edit = can('write'), rev = r.review;
+  const edit = can('write'), rev = r.review, cats = opts.data?.()?.categories || [];
   const left = rev ? rev.findings.filter(f => !f.done) : [];
   const when = rev ? new Date(rev.at).toLocaleString([], { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }) : '';
   box.innerHTML = `
@@ -269,14 +269,18 @@ async function checkPanel(box, opts) {
     <p class="hint">Claude looks over all of ${esc(year)} the way a CPA or an IRS examiner would: anything that looks like it's in the wrong category, risky items, possible duplicates and what's missing.
       Nothing changes until you click a fix, and every fix can be undone from History.${r.ai ? '' : ' <b>Turn Claude on first:</b> add ANTHROPIC_API_KEY on Render.'}</p>
     ${!rev ? '' : `<p class="hint">Checked ${esc(when)} · ${rev.checked.toLocaleString()} transactions · ${left.length ? `<b>${left.length} of ${rev.findings.length} still open</b>` : rev.findings.length ? 'all handled' : 'nothing to fix'}</p>
+      ${edit && left.some(f => f.suggested && f.count) ? `<p><button class="btn primary" id="applyall">Make all ${left.filter(f => f.suggested && f.count).length} of Claude's category fixes</button>
+        <span class="hint">You'll see the list first. One change: History → Undo puts it all back.</span></p>` : ''}
       ${rev.findings.length ? `<ol class="findings">${rev.findings.map((f, i) => `
         <li class="finding sev-${esc(f.severity)}${f.done ? ' done' : ''}" data-i="${i}">
           <div class="fhead"><span class="sev">${esc(SEV[f.severity] || f.severity)}</span><span class="fkind">${esc(KIND[f.kind] || f.kind)}</span>
             <b>${esc(f.title)}</b>${f.done ? `<span class="fdone">${f.done === 'fixed' ? '✓ Fixed' : 'Set aside'}</span>` : ''}</div>
           <p>${esc(f.detail)}</p>
           ${f.count ? `<details><summary>${f.count.toLocaleString()} transaction${f.count === 1 ? '' : 's'}, ${esc(fmt(f.total))}</summary>
-            <table class="report"><tbody>${f.sample.map(t => `<tr><td>${esc(t.date)}</td><td>${esc(t.description)}</td><td>${esc(t.category)}</td><td class="num">${esc(fmt(t.amount))}</td></tr>`).join('')}</tbody></table>
-            ${f.count > f.sample.length ? `<p class="hint">The ${f.sample.length} biggest are shown.</p>` : ''}</details>` : ''}
+            <table class="report flines"><tbody>${(f.lines || f.sample).map(t => `<tr data-tx="${esc(t.id || '')}"><td>${esc(t.date)}</td><td>${esc(t.payee ? `${t.payee} / ${t.description}` : t.description)}</td>
+              <td>${edit && t.id ? `<select class="fcat" aria-label="Category">${catOptions(cats, t.category)}</select>` : esc(t.category)}</td><td class="num">${esc(fmt(t.amount))}</td></tr>`).join('')}</tbody></table>
+            ${f.count > (f.lines || f.sample).length ? `<p class="hint">The ${(f.lines || f.sample).length} biggest are shown.</p>` : ''}
+            ${edit ? '<p class="hint">Pick a category on any line to re-file just that one. History → Undo puts it back.</p>' : ''}</details>` : ''}
           ${edit ? `<div class="factions">
             ${!f.done && f.suggested && f.count ? `<button class="btn primary" data-move>Move ${f.count === 1 ? 'it' : `all ${f.count.toLocaleString()}`} to ${esc(f.suggested)}</button>` : ''}
             ${!f.done ? `<button class="btn ghost" data-mark="fixed">I fixed it</button><button class="notebtn" data-mark="dismissed">Looks fine, set aside</button>` : `<button class="notebtn" data-mark="">Reopen</button>`}
@@ -297,6 +301,32 @@ async function checkPanel(box, opts) {
       toast(`Moved ${f.count.toLocaleString()} to ${f.suggested}. Undo it from History if that was wrong.`);
       await opts.reload?.(); await checkPanel(box, opts); needs($('#cpaneeds'), opts);
     } catch (e) { toast(e.message); b.disabled = false; }
+  });
+  $$('.fcat', box).forEach(s => s.onchange = async () => {
+    const id = s.closest('tr').dataset.tx;
+    s.disabled = true;
+    try {
+      await api(B(`/transactions/${encodeURIComponent(id)}`), { method: 'PATCH', json: { category: s.value } });
+      toast(`Filed under ${s.value}. Undo it from History if that was wrong.`);
+      await opts.reload?.();
+    } catch (e) { toast(e.message); }
+    s.disabled = false;
+  });
+  $('#applyall', box)?.addEventListener('click', () => {
+    const list = left.filter(f => f.suggested && f.count);
+    const d = dialog(`<h2>Make Claude's ${list.length} category fixes?</h2>
+      <p class="hint">These lines move to the category Claude suggests. Check the list; you can undo it all from History.</p>
+      <ul class="applylist">${list.map(f => `<li><b>${esc(f.title)}</b><br>${f.count.toLocaleString()} transaction${f.count === 1 ? '' : 's'}, ${esc(fmt(Math.abs(f.total)))} → <b>${esc(f.suggested)}</b></li>`).join('')}</ul>
+      <div class="formbtns"><button class="btn primary" id="applygo">Make these fixes</button> <button class="btn ghost" data-close>Cancel</button></div>`, { wide: true });
+    $('#applygo', d).onclick = async e => {
+      e.target.disabled = true; e.target.textContent = 'Moving…';
+      try {
+        const r = await api(B('/review/apply-all'), { json: { year } });
+        closeDialog();
+        toast(`Moved ${r.moved.toLocaleString()} transaction${r.moved === 1 ? '' : 's'} (${r.fixes} fix${r.fixes === 1 ? '' : 'es'}). Undo it from History if anything looks wrong.`, [], 15000);
+        await opts.reload?.(); await checkPanel(box, opts); needs($('#cpaneeds'), opts);
+      } catch (err) { toast(err.message); e.target.disabled = false; e.target.textContent = 'Make these fixes'; }
+    };
   });
   $$('[data-mark]', box).forEach(b => b.onclick = async () => {
     try { await mark(Number(b.closest('li').dataset.i), b.dataset.mark); await checkPanel(box, opts); } catch (e) { toast(e.message); }

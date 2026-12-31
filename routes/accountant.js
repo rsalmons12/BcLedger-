@@ -1,5 +1,6 @@
 // For the accountant: 1099 tracking and the year-end package.
 import { Router } from 'express';
+import { tx } from '../lib/db.js';
 import { merchantKey, payeeName, normalize, ZELLE, PAY_APP } from '../lib/categorize.js';
 import multer from 'multer';
 import { sendXLSX, buildXLSX } from '../lib/table.js';
@@ -127,6 +128,21 @@ export function accountantRoutes(pool, reports, ledger) {
   const lastReview = async (bookId, year) => (await all('SELECT data, created_at FROM claude_reviews WHERE book_id = $1 AND year = $2', [bookId, year]))[0];
   r.get(`${B}/review`, async (req, res) => {
     const year = yearOf(req.query.year), row = await lastReview(req.book.id, year);
+    // A fix made by "Make all" that was undone in History is open again.
+    const applied = (row?.data.findings || []).filter(f => f.applied && f.done === 'fixed');
+    if (applied.length) {
+      const ids = applied.flatMap(f => f.ids);
+      const cat = new Map((await all('SELECT id, category FROM transactions WHERE book_id = $1 AND id = ANY($2::text[])', [req.book.id, ids])).map(t => [t.id, t.category]));
+      for (const f of applied) if (f.ids.some(id => cat.has(id) && cat.get(id) !== f.suggested)) { f.done = ''; delete f.applied; }
+    }
+    // Each finding's transactions as they are now (biggest first), so they can be re-filed in place.
+    const allIds = (row?.data.findings || []).flatMap(f => f.ids || []);
+    if (allIds.length) {
+      const now = new Map((await all(`SELECT id, date::text, description, payee, amount::float, category FROM transactions
+        WHERE book_id = $1 AND id = ANY($2::text[])`, [req.book.id, allIds])).map(t => [t.id, t]));
+      for (const f of row.data.findings) f.lines = (f.ids || []).map(id => now.get(id)).filter(Boolean)
+        .sort((a, b) => Math.abs(b.amount) - Math.abs(a.amount)).slice(0, 25);
+    }
     res.json({ ai: aiEnabled(), year, review: row ? { ...row.data, at: row.created_at } : null });
   });
   r.post(`${B}/review`, async (req, res) => {
@@ -163,6 +179,23 @@ export function accountantRoutes(pool, reports, ledger) {
     await pool.query(`INSERT INTO claude_reviews (book_id, year, data) VALUES ($1, $2, $3)
       ON CONFLICT (book_id, year) DO UPDATE SET data = $3, created_at = now()`, [bookId, year, JSON.stringify(data)]);
     res.json({ ai: true, year, review: { ...data, at: new Date().toISOString() } });
+  });
+  // Every open "wrong category" finding moved to Claude's suggestion at once: one change in History.
+  r.post(`${B}/review/apply-all`, async (req, res) => {
+    if (!can(req.role, 'write')) return res.status(403).json({ error: 'Read-only access.' });
+    const year = yearOf(req.body?.year), bookId = req.book.id, row = await lastReview(bookId, year);
+    if (!row) return res.status(404).json({ error: 'Run Claude\'s check first.' });
+    const names = new Set((await all('SELECT name FROM categories WHERE book_id = $1', [bookId])).map(c => c.name));
+    let moved = 0, fixes = 0;
+    await tx(pool, async c => {
+      for (const f of row.data.findings || []) {
+        if (f.done || !f.suggested || !names.has(f.suggested) || !f.ids?.length) continue;
+        const { rowCount } = await c.query("UPDATE transactions SET category = $1, source = 'manual', guess = NULL WHERE book_id = $2 AND id = ANY($3::text[])", [f.suggested, bookId, f.ids]);
+        moved += rowCount; fixes++; f.done = 'fixed'; f.applied = true;
+      }
+      await c.query('UPDATE claude_reviews SET data = $3 WHERE book_id = $1 AND year = $2', [bookId, year, JSON.stringify(row.data)]);
+    });
+    res.json({ ok: true, moved, fixes });
   });
   // Mark a finding fixed or set aside, so the list only shows what's left.
   r.patch(`${B}/review/:i`, async (req, res) => {

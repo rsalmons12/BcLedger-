@@ -550,3 +550,4 @@ table.owneritems td:nth-child(3){width:170px}
 /* Claude bar on the Overview */
 .claudebar h2{margin:0 0 4px} .claudebar p{margin:4px 0 10px}
 .claudebar.warn{border-left:5px solid #d9452b;background:#fff6f4}
+.applylist{margin:8px 0 14px;padding-left:20px;max-height:50vh;overflow:auto}.applylist li{margin:0 0 8px}
