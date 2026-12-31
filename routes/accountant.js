@@ -596,7 +596,7 @@ export function accountantRoutes(pool, reports, ledger) {
     }
     if (owners.length === 1) { per[0] += unassigned; unassigned = 0; }
     return {
-      year, groups: OWNER_ITEMS, filing: FILING, netProfit: tax.netProfit, unassignedDraws: r2(unassigned),
+      year, groups: OWNER_ITEMS, filing: FILING, netProfit: tax.netProfit, unassignedDraws: r2(unassigned), entity: cleanProfile(book.profile || {}).entity || '',
       owners: owners.map((o, i) => {
         const d = cleanOwnerTax(rows.find(x => x.owner === o.name)?.data || {});
         return { name: o.name, pct: o.pct, data: d, progress: ownerProgress(d),

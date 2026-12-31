@@ -187,7 +187,9 @@ async function ownersPanel(box) {
         <div class="kpi"><div class="l">Share of ${esc(year)} net profit</div><div class="v">${o.fromBooks.share != null ? fmt(o.fromBooks.share).replace(/\.\d\d$/, '') : '–'}</div><div class="d">${o.pct != null ? `${o.pct}% of ${fmt(r.netProfit).replace(/\.\d\d$/, '')}` : 'add their share % in the profile'}</div></div>
         <div class="kpi"><div class="l">Owner draws paid to ${esc(o.name.split(' ')[0])}</div><div class="v">${fmt(o.fromBooks.draws).replace(/\.\d\d$/, '')}</div><div class="d">filed as Owner draw${r.owners.length > 1 ? ', with their name on it' : ''}</div></div>
       </div>
-      <p class="hint">Your CPA uses the profit share for ${o.pct != null && r.owners.length > 1 ? 'your K-1' : 'your Schedule C and self-employment tax'}; draws aren't taxed again, but they want the total.</p>
+      <p class="hint">${r.entity === 'scorp' ? `As an S corporation, the business gives ${esc(o.name.split(' ')[0])} a K-1 for this share of the profit, taxed on the personal return. An owner who works in the business must also be paid a reasonable salary through payroll (a W-2); draws (distributions) aren't taxed again.`
+        : r.entity === 'ccorp' ? 'A C corporation pays its own tax on the profit; owners are taxed on salary (W-2) and on dividends they receive.'
+        : `Your CPA uses the profit share for ${o.pct != null && r.owners.length > 1 ? 'your K-1' : 'your Schedule C and self-employment tax'}; draws aren't taxed again, but they want the total.`}</p>
       <div class="pgrid">
         <label class="field">Filing status<select data-f="filing"><option value="">Pick one…</option>${Object.entries(r.filing).map(([k, v]) => `<option value="${k}"${d.filing === k ? ' selected' : ''}>${v}</option>`).join('')}</select></label>
         <label class="field">Dependents<input data-f="dependents" type="number" min="0" max="20" value="${d.dependents ?? ''}" placeholder="How many"></label>
