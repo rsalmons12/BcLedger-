@@ -35,7 +35,7 @@ export const isCardAccount = a => CARD.test(String(a || ''));
 // Payees in these categories never get a 1099 (employees get a W-2; tax offices, utilities,
 // insurers, banks, airlines and restaurants don't), however they were paid.
 const NEVER = new Set(['Wages', 'Taxes & licenses', 'Utilities', 'Phone & internet', 'Bank fees', 'Interest', 'Insurance', 'Meals', 'Travel',
-  'Software & subscriptions', 'Owner draw', 'Transfers', 'Credit card payments', 'Taxes', 'Fees & interest', 'Loans to others', 'Loans received', 'Charitable donations', 'Gifts & donations']);
+  'Software & subscriptions', 'Owner draw', 'Transfers', 'Credit card payments', 'Taxes', 'Fees & interest', 'Loans to others', 'Loans received', 'Charitable donations', 'Gifts & donations', 'Property & equipment purchases', 'Deposits & escrow']);
 const REVIEW = 'Checks & payments to review';
 // How it was paid: check and Zelle are yours to report; payment apps and cards usually report it themselves (1099-K).
 function method(t) {
@@ -715,8 +715,10 @@ export function accountantRoutes(pool, reports, ledger) {
     const ded = list => usd(list.reduce((s, t) => s - t.amount * (t.share || 0), 0));
     const line = '-'.repeat(64);
     const loans = await all(`SELECT category, COALESCE(SUM(-amount) FILTER (WHERE amount < 0), 0)::float AS out, COALESCE(SUM(amount) FILTER (WHERE amount > 0), 0)::float AS in
-      FROM transactions WHERE book_id = $1 AND category IN ('Loans to others', 'Loans received') AND date BETWEEN $2 AND $3 AND NOT voided GROUP BY category ORDER BY category`,
+      FROM transactions WHERE book_id = $1 AND category IN ('Loans to others', 'Loans received', 'Deposits & escrow') AND date BETWEEN $2 AND $3 AND NOT voided GROUP BY category ORDER BY category`,
     [bookId, `${year}-01-01`, `${year}-12-31`]);
+    const assets = await all(`SELECT date::text, NULLIF(payee, '') AS payee, description, -amount::float AS paid, note FROM transactions
+      WHERE book_id = $1 AND category = 'Property & equipment purchases' AND amount < 0 AND date BETWEEN $2 AND $3 AND NOT voided ORDER BY date`, [bookId, `${year}-01-01`, `${year}-12-31`]);
     const giftRows = await all(`SELECT NULLIF(payee, '') AS payee, description, -amount::float AS paid FROM transactions
       WHERE book_id = $1 AND category = 'Charitable donations' AND amount < 0 AND date BETWEEN $2 AND $3 AND NOT voided`, [bookId, `${year}-01-01`, `${year}-12-31`]);
     const giftMap = new Map();
@@ -753,7 +755,10 @@ export function accountantRoutes(pool, reports, ledger) {
         ...(ownerPack.unassignedDraws ? [`- ${usd(ownerPack.unassignedDraws)} in owner draws has no owner's name on it: ask the owners who received it.`] : [])] : []),
       '', 'STILL OPEN', line, ...(todo.length ? todo.map(i => `- ${i.title}${i.detail ? `. ${i.detail}` : ''}`) : ['- Nothing: every checklist item is done.']),
       ...notes.map(i => `- Note: ${i.title}${i.detail ? `. ${i.detail}` : ''}`),
-      ...(loans.length ? ['', 'LOANS (not income or expenses; for the balance sheet)', line,
+      ...(assets.length ? ['', 'PROPERTY AND EQUIPMENT BOUGHT (not expensed here: to depreciate, or expense under Section 179 / bonus depreciation)', line,
+        ...assets.map(x => `- ${x.date}  ${usd(x.paid)}  ${x.payee || x.description}${x.note ? `  (${x.note})` : ''}`),
+        `  Total: ${usd(assets.reduce((s, x) => s + x.paid, 0))}. Land is never depreciated; buildings, vehicles and equipment are.`] : []),
+      ...(loans.length ? ['', 'LOANS, DEPOSITS AND ESCROW (not income or expenses; for the balance sheet)', line,
         ...loans.map(x => `- ${x.category}: ${usd(x.out)} out, ${usd(x.in)} in during ${year}. Every line is on the Transactions sheet.`)] : []),
       ...(gifts.length ? ['', 'CHARITABLE DONATIONS (not on Schedule C: for Schedule A, or the K-1 for an S-corp or partnership)', line,
         ...gifts.map(x => `- ${x.who}: ${usd(x.total)} in ${x.n} gift${x.n === 1 ? '' : 's'}${x.big ? ` (${x.big} of $250 or more: a written acknowledgment from the charity is needed)` : ''}`),

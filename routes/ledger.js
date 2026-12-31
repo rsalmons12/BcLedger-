@@ -53,7 +53,7 @@ export function ledgerRoutes(pool, loadBook) {
   // Your rules first; then anything over $5,000 going out waits for a look (with Ledger's
   // guess kept); then Claude's rules and the built-in keywords.
   // Card payments, transfers, checks and Zelle keep their own buckets.
-  const OWN_BUCKET = ['Transfers', 'Credit card payments', 'Checks & payments to review', 'Owner draw', 'Loans to others', 'Loans received', 'Charitable donations'];
+  const OWN_BUCKET = ['Transfers', 'Credit card payments', 'Checks & payments to review', 'Owner draw', 'Loans to others', 'Loans received', 'Charitable donations', 'Property & equipment purchases', 'Deposits & escrow'];
   // Rules the owner set up on purpose (origin 'you') file by themselves. A rule learned from
   // one click (origin 'learned') only suggests: the line stays where Ledger would put it on its
   // own, with the owner's category pre-filled in To review, and nothing moves until they click.
