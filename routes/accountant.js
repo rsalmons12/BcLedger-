@@ -138,7 +138,7 @@ export function accountantRoutes(pool, reports, ledger) {
     // Each finding's transactions as they are now (biggest first), so they can be re-filed in place.
     const allIds = (row?.data.findings || []).flatMap(f => f.ids || []);
     if (allIds.length) {
-      const now = new Map((await all(`SELECT id, date::text, description, payee, amount::float, category FROM transactions
+      const now = new Map((await all(`SELECT id, date::text, description, payee, amount::float, category, note FROM transactions
         WHERE book_id = $1 AND id = ANY($2::text[])`, [req.book.id, allIds])).map(t => [t.id, t]));
       for (const f of row.data.findings) f.lines = (f.ids || []).map(id => now.get(id)).filter(Boolean)
         .sort((a, b) => Math.abs(b.amount) - Math.abs(a.amount)).slice(0, 25);

@@ -277,10 +277,10 @@ async function checkPanel(box, opts) {
             <b>${esc(f.title)}</b>${f.done ? `<span class="fdone">${f.done === 'fixed' ? '✓ Fixed' : 'Set aside'}</span>` : ''}</div>
           <p>${esc(f.detail)}</p>
           ${f.count ? `<details><summary>${f.count.toLocaleString()} transaction${f.count === 1 ? '' : 's'}, ${esc(fmt(f.total))}</summary>
-            <table class="report flines"><tbody>${(f.lines || f.sample).map(t => `<tr data-tx="${esc(t.id || '')}"><td>${esc(t.date)}</td><td>${esc(t.payee ? `${t.payee} / ${t.description}` : t.description)}</td>
+            <table class="report flines"><tbody>${(f.lines || f.sample).map(t => `<tr data-tx="${esc(t.id || '')}"><td>${esc(t.date)}</td><td>${esc(t.payee ? `${t.payee} / ${t.description}` : t.description)}${edit && t.id ? `<input class="fnote" value="${esc(t.note || '')}" placeholder="Add a note: what it was for" aria-label="Note">` : t.note ? `<span class="note">${esc(t.note)}</span>` : ''}</td>
               <td>${edit && t.id ? `<select class="fcat" aria-label="Category">${catOptions(cats, t.category)}</select>` : esc(t.category)}</td><td class="num">${esc(fmt(t.amount))}</td></tr>`).join('')}</tbody></table>
             ${f.count > (f.lines || f.sample).length ? `<p class="hint">The ${(f.lines || f.sample).length} biggest are shown.</p>` : ''}
-            ${edit ? '<p class="hint">Pick a category on any line to re-file just that one. History → Undo puts it back.</p>' : ''}</details>` : ''}
+            ${edit ? '<p class="hint">Pick a category on any line to re-file just that one, and add a note saying what it was for (it goes to your CPA with the year-end package). History → Undo puts it back.</p>' : ''}</details>` : ''}
           ${edit ? `<div class="factions">
             ${!f.done && f.suggested && f.count ? `<button class="btn primary" data-move>Move ${f.count === 1 ? 'it' : `all ${f.count.toLocaleString()}`} to ${esc(f.suggested)}</button>` : ''}
             ${!f.done ? `<button class="btn ghost" data-mark="fixed">I fixed it</button><button class="notebtn" data-mark="dismissed">Looks fine, set aside</button>` : `<button class="notebtn" data-mark="">Reopen</button>`}
@@ -301,6 +301,18 @@ async function checkPanel(box, opts) {
       toast(`Moved ${f.count.toLocaleString()} to ${f.suggested}. Undo it from History if that was wrong.`);
       await opts.reload?.(); await checkPanel(box, opts); needs($('#cpaneeds'), opts);
     } catch (e) { toast(e.message); b.disabled = false; }
+  });
+  $$('.fnote', box).forEach(inp => {
+    let saved = inp.value;
+    const save = async () => {
+      if (inp.value === saved) return;
+      try {
+        await api(B(`/transactions/${encodeURIComponent(inp.closest('tr').dataset.tx)}`), { method: 'PATCH', json: { note: inp.value } });
+        saved = inp.value; toast('Note saved.');
+      } catch (e) { toast(e.message); }
+    };
+    inp.onblur = save;
+    inp.onkeydown = e => { if (e.key === 'Enter') { e.preventDefault(); inp.blur(); } };
   });
   $$('.fcat', box).forEach(s => s.onchange = async () => {
     const id = s.closest('tr').dataset.tx;
